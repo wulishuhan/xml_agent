@@ -1,10 +1,10 @@
 /**
-双协议（XML 默认 / JSON 可选）守卫测试
+三协议（XML 默认 / JSON 可选 / 文言实验）守卫测试
 
-两套协议共用执行层（runtime + actions），区别只在解析与提示词。本文件钉住四件事：
+三套协议共用执行层（runtime + actions），区别只在解析与提示词。本文件钉住四件事：
 1. 协议名归一化与默认值（非法值一律退回 xml）；
-2. XML 解析器把节点归一化成统一的 { action, params } 信封；
-3. 提示词按协议路由到 prompts/xml 与 prompts/json 两个文件夹，各自独立；
+2. 各协议解析器把回复归一化成统一的 { action, params } 信封；
+3. 提示词按协议路由到 prompts/<protocol>/，各自独立且变体原文行精确命中；
 4. 配置层 agent.protocol 的默认值 / 校验 / 环境变量覆盖。
 */
 
@@ -34,6 +34,9 @@ const {
     systemPromptVariantCountFor,
 } = require("../../prompts/protocol");
 const schema = require("../../config/schema");
+const { getVariantMismatches: getXmlVariantMismatches } = require("../../prompts/xml/system-prompt-variants");
+const { getVariantMismatches: getJsonVariantMismatches } = require("../../prompts/json/system-prompt-variants");
+const { getVariantMismatches: getWenyanVariantMismatches } = require("../../prompts/wenyan/system-prompt-variants");
 
 let pass = 0;
 let total = 0;
@@ -177,16 +180,20 @@ async function main() {
         assert.strictEqual(xml.includes("JSON 动作"), false);
         assert.strictEqual(json.includes("XML 动作"), false);
     });
-    check("两套协议各有 4 套变体，索引可复现", () => {
-        assert.strictEqual(systemPromptVariantCountFor("xml"), 4);
-        assert.strictEqual(systemPromptVariantCountFor("json"), 4);
-        for (const protocol of ["xml", "json"]) {
+    check("三套协议各有 4 套变体，索引可复现", () => {
+        for (const protocol of ["xml", "json", "wenyan"]) {
+            assert.strictEqual(systemPromptVariantCountFor(protocol), 4);
             const v = pickSystemPromptVariantForProtocol(protocol);
             assert.strictEqual(
                 getSystemPromptVariantForProtocol(v, protocol),
                 getSystemPromptVariantForProtocol(v, protocol)
             );
         }
+    });
+    check("三套协议变体原文行均精确命中各自 SYSTEM_PROMPT", () => {
+        assert.deepStrictEqual(getXmlVariantMismatches(), []);
+        assert.deepStrictEqual(getJsonVariantMismatches(), []);
+        assert.deepStrictEqual(getWenyanVariantMismatches(), []);
     });
 
     // ---- 5. 配置层 ----
