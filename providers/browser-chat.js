@@ -13,6 +13,19 @@ const TRAILING_SLASH_PATTERN = new RegExp("/+$");
 const EMPTY_RESPONSE_CODE = "EMPTY_RESPONSE";
 
 /**
+页面在"等待回复"途中关闭时的两种结果码。
+
+- PAGE_RECOVERED：ensurePageAlive() 已把页面救回来，但这轮的消息/快照基线已作废，
+  必须由 send() 重发整条消息才能可靠地区分"这次的新回复"和会话里的旧回复。
+- PAGE_CLOSED：连页面都救不回来，直接交给上层重试。
+
+两者都带 code 而不是靠 message 文本判断，避免各平台 collectResponse 的 catch
+把"页面没了"当成普通 DOM 抖动吞掉（Gemini 抓旧回复的根因之一）。
+*/
+const PAGE_RECOVERED_CODE = "PAGE_RECOVERED";
+const PAGE_CLOSED_CODE = "PAGE_CLOSED";
+
+/**
 平台画像：网页版对话 provider 之间真正的差异只有这几个常量。
 子类通过 `super({ ...options, profile: PROFILE })` 注入。
 */
@@ -130,7 +143,7 @@ class BrowserChatProvider extends BrowserAgent {
 
         while (Date.now() - start < timeout) {
             if (!this.isPageAlive()) {
-                throw new Error(this.name + " page was closed while waiting for response");
+                await this.handlePageClosedWhileWaiting("waitForResponseStart");
             }
 
             try {
@@ -182,24 +195,95 @@ class BrowserChatProvider extends BrowserAgent {
         this.assertMessage(message);
         await this.ensureReady();
 
-        // 先记录"发送前"的状态，之后靠它区分新回复与历史回复
-        const before = await this.captureResponseSnapshot();
+        // 等待期间若页面关闭并自愈成功，消息本身已经发出但快照基线作废，
+        // 需要重发一次并重建基线，否则会把会话里的旧回复当成这次的结果。
+        // 代价：页面上可能出现两条相同消息；相比"把历史回复当结果"这个错误可轻得多。
+        const attempts = this.sendRecoveryAttempts || 2;
+        for (let attempt = 0; attempt < attempts; attempt++) {
+            // 先记录"发送前"的状态，之后靠它区分新回复与历史回复
+            const before = await this.captureResponseSnapshot();
 
-        await this.insertMessage(message);
-        await this.deliverMessage();
-        await this.afterDelivered();
+            await this.insertMessage(message);
+            await this.deliverMessage();
+            await this.afterDelivered();
 
-        this.refreshConversationId();
+            this.refreshConversationId();
 
-        const response = await this.collectResponse(before);
+            let response;
+            try {
+                response = await this.collectResponse(before);
+            } catch (error) {
+                const recovered = this.isPageRecoveredError(error);
+                if (!recovered || attempt === attempts - 1) {
+                    throw error;
+                }
+                console.warn(
+                    "[" +
+                        this.name +
+                        "] page recovered while waiting for response; resending message (" +
+                        (attempt + 1) +
+                        "/" +
+                        (attempts - 1) +
+                        ")"
+                );
+                await this.ensureReady();
+                continue;
+            }
 
-        if (!response || !response.trim()) {
-            throw new Error(this.name + " returned an empty response");
+            if (!response || !response.trim()) {
+                throw new Error(this.name + " returned an empty response");
+            }
+
+            this.refreshConversationId();
+
+            return response;
         }
 
-        this.refreshConversationId();
+        throw new Error(this.name + " could not complete send after page recovery");
+    }
 
-        return response;
+    /**
+    等待回复期间发现页面没了：先尝试自愈。
+    救回来不代表这轮还能继续 —— 旧快照已经失效，抛带 code 的错误让 send() 重发；
+    救不回来就直接判死，交给上层 Agent 重试（下一步会再走 ensureReady）。
+    */
+    async handlePageClosedWhileWaiting(context) {
+        let recovered = false;
+        try {
+            recovered = await this.ensurePageAlive();
+        } catch (error) {
+            console.warn(
+                "[" + this.name + "] recovery during response wait threw: " + error.message
+            );
+        }
+
+        if (!recovered || !this.isPageAlive()) {
+            const error = new Error(
+                this.name + " page was closed while waiting for response (" + context + ")"
+            );
+            error.code = PAGE_CLOSED_CODE;
+            throw error;
+        }
+
+        const error = new Error(
+            this.name + " page was recovered while waiting for response (" + context + ")"
+        );
+        error.code = PAGE_RECOVERED_CODE;
+        throw error;
+    }
+
+    isPageRecoveredError(error) {
+        return !!error && error.code === PAGE_RECOVERED_CODE;
+    }
+
+    /**
+    供各平台 collectResponse 的 catch 判断：这类错误不能被降级逻辑吞掉。
+    */
+    isPageUnavailableError(error) {
+        return (
+            !!error &&
+            (error.code === PAGE_RECOVERED_CODE || error.code === PAGE_CLOSED_CODE)
+        );
     }
 
     assertMessage(message) {
@@ -299,7 +383,7 @@ class BrowserChatProvider extends BrowserAgent {
 
         while (Date.now() - start < timeout) {
             if (!this.isPageAlive()) {
-                throw new Error(this.name + " page was closed while waiting for response");
+                await this.handlePageClosedWhileWaiting("waitForNewResponseKey");
             }
 
             const keys = await this.getAssistantMessageKeys();
@@ -461,4 +545,6 @@ module.exports = {
     DEFAULT_CONVERSATION_PATTERN,
     TRAILING_SLASH_PATTERN,
     EMPTY_RESPONSE_CODE,
+    PAGE_RECOVERED_CODE,
+    PAGE_CLOSED_CODE,
 };

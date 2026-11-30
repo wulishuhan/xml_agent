@@ -252,7 +252,7 @@ class ChatGPTProvider extends BrowserChatProvider {
 
         while (Date.now() - start < this.responseTimeout) {
             if (!this.isPageAlive()) {
-                throw new Error(this.name + " page was closed while waiting for response");
+                await this.handlePageClosedWhileWaiting("chatgptCollectResponse");
             }
 
             const text = await this.getLastResponse();

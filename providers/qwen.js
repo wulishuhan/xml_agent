@@ -130,7 +130,7 @@ class QwenProvider extends BrowserChatProvider {
 
         while (Date.now() - start < startTimeout) {
             if (!this.isPageAlive()) {
-                throw new Error("[Qwen] page was closed while waiting for generation start");
+                await this.handlePageClosedWhileWaiting("qwenGenerationStart");
             }
 
             const state = await this.getGenerationState();
@@ -170,7 +170,7 @@ class QwenProvider extends BrowserChatProvider {
 
         while (Date.now() - finishStart < finishTimeout) {
             if (!this.isPageAlive()) {
-                throw new Error("[Qwen] page was closed while waiting for generation finish");
+                await this.handlePageClosedWhileWaiting("qwenGenerationFinish");
             }
 
             const state = await this.getGenerationState();

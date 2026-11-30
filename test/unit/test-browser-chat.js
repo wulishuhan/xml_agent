@@ -18,6 +18,11 @@ const { ChatGPTProvider } = require("../../providers/chatgpt");
 const { QwenProvider } = require("../../providers/qwen");
 const { DeepSeekProvider } = require("../../providers/deepseek");
 const { GlmProvider } = require("../../providers/glm");
+const { GeminiProvider } = require("../../providers/gemini");
+const {
+    PAGE_RECOVERED_CODE,
+    PAGE_CLOSED_CODE,
+} = require("../../providers/browser-chat");
 const { hasActionEnvelope } = require("../../providers/action-tag");
 const { collectFiberCandidates, collectChildFiberCandidate } = require("../../providers/dom/fiber");
 
@@ -788,6 +793,199 @@ async function main() {
             "失败前仍尝试过输入元素回车这一级",
             deadSender.log.indexOf("input-enter") !== -1,
             JSON.stringify(deadSender.log)
+        );
+    }
+
+    // ------------------------------------------------------------
+    // 等待回复期间页面关闭：自愈 + 重发
+    // ------------------------------------------------------------
+    {
+        const provider = make(ChatGPTProvider);
+        let alive = false;
+        provider.isPageAlive = () => alive;
+        provider.ensurePageAlive = async () => {
+            alive = true;
+            return true;
+        };
+
+        let threw = null;
+        try {
+            await provider.handlePageClosedWhileWaiting("unit-test");
+        } catch (error) {
+            threw = error;
+        }
+        check(
+            "页面救回来后抛 PAGE_RECOVERED，交给 send 重发",
+            threw && threw.code === PAGE_RECOVERED_CODE,
+            threw && threw.code
+        );
+        check(
+            "PAGE_RECOVERED 同时被两个判定函数识别",
+            provider.isPageRecoveredError(threw) && provider.isPageUnavailableError(threw)
+        );
+    }
+
+    {
+        const provider = make(ChatGPTProvider);
+        provider.isPageAlive = () => false;
+        provider.ensurePageAlive = async () => false;
+
+        let threw = null;
+        try {
+            await provider.handlePageClosedWhileWaiting("unit-test");
+        } catch (error) {
+            threw = error;
+        }
+        check(
+            "页面救不回来抛 PAGE_CLOSED",
+            threw && threw.code === PAGE_CLOSED_CODE,
+            threw && threw.code
+        );
+        check(
+            "PAGE_CLOSED 只被 isPageUnavailableError 识别",
+            provider.isPageUnavailableError(threw) && !provider.isPageRecoveredError(threw)
+        );
+    }
+
+    {
+        // 自愈后 send 重发整条消息，并重建快照基线（否则会拿旧回复当结果）
+        const provider = make(ChatGPTProvider);
+        const order = [];
+        let snapshots = 0;
+        let collects = 0;
+        provider.isPageAlive = () => true;
+        provider.refreshConversationId = () => order.push("refresh");
+        provider.captureResponseSnapshot = async () => {
+            snapshots += 1;
+            order.push("snapshot" + snapshots);
+            return { count: snapshots, text: "" };
+        };
+        provider.insertMessage = async () => order.push("insert");
+        provider.deliverMessage = async () => order.push("deliver");
+        provider.afterDelivered = async () => order.push("after");
+        provider.collectResponse = async (before) => {
+            collects += 1;
+            order.push("collect" + collects);
+            if (collects === 1) {
+                const error = new Error("page recovered while waiting for response");
+                error.code = PAGE_RECOVERED_CODE;
+                throw error;
+            }
+            check("重发后快照基线已重建", before.count === 2, "count=" + before.count);
+            return "answer-2";
+        };
+
+        const response = await provider.send("hi");
+        check("自愈后重发并返回新回复", response === "answer-2", response);
+        check(
+            "重发执行两轮完整发送时序",
+            order.join(",") ===
+                "snapshot1,insert,deliver,after,refresh,collect1,snapshot2,insert,deliver,after,refresh,collect2,refresh",
+            order.join(",")
+        );
+    }
+
+    {
+        // 连续自愈有上限，不能无限重发
+        const provider = make(ChatGPTProvider);
+        provider.isPageAlive = () => true;
+        provider.refreshConversationId = () => {};
+        provider.captureResponseSnapshot = async () => ({ count: 0, text: "" });
+        provider.insertMessage = async () => {};
+        provider.deliverMessage = async () => {};
+        provider.afterDelivered = async () => {};
+        let collects = 0;
+        provider.collectResponse = async () => {
+            collects += 1;
+            const error = new Error("page recovered");
+            error.code = PAGE_RECOVERED_CODE;
+            throw error;
+        };
+
+        let threw = null;
+        try {
+            await provider.send("hi");
+        } catch (error) {
+            threw = error;
+        }
+        check(
+            "连续自愈到上限后停止重发",
+            threw !== null && collects === 2,
+            "collects=" + collects
+        );
+    }
+
+    {
+        // Gemini：页面不可用错误不能被 collectResponse 降级吞掉
+        const provider = make(GeminiProvider);
+        provider.isPageAlive = () => true;
+        let startCalled = false;
+        provider.waitForNewResponseKey = async () => {
+            const error = new Error("page was closed while waiting for response");
+            error.code = PAGE_RECOVERED_CODE;
+            throw error;
+        };
+        provider.waitForResponseStart = async () => {
+            startCalled = true;
+            return true;
+        };
+        provider.waitForFinalResponse = async () => "stale";
+
+        let threw = null;
+        try {
+            await provider.collectResponse({ keys: [], count: 0, text: "" });
+        } catch (error) {
+            threw = error;
+        }
+        check(
+            "Gemini 不吞掉页面恢复错误、不降级抓旧回复",
+            threw && threw.code === PAGE_RECOVERED_CODE && !startCalled,
+            threw && threw.code
+        );
+    }
+
+    {
+        // Gemini：键没变化时不能再取最后一条历史回复
+        const provider = make(GeminiProvider);
+        provider.isPageAlive = () => true;
+        provider.waitForNewResponseKey = async () => {
+            throw new Error("key detection failed");
+        };
+        provider.waitForResponseStart = async () => true;
+        provider.getAssistantMessageKeys = async () => ["gemini:0:3:old"];
+
+        let threw = null;
+        try {
+            await provider.collectResponse({
+                keys: ["gemini:0:3:old"],
+                count: 1,
+                text: "old answer",
+            });
+        } catch (error) {
+            threw = error;
+        }
+        check(
+            "Gemini 无新键时抛 NO_NEW_RESPONSE，不取最后一条旧回复",
+            threw && threw.code === "NO_NEW_RESPONSE",
+            threw && threw.code
+        );
+    }
+
+    {
+        // Gemini 快照要等消息列表稳定，不能把加载中的历史回复当成基线
+        const provider = make(GeminiProvider);
+        const reads = [[], ["gemini:0:3:old"], ["gemini:0:3:old"], ["gemini:0:3:old"]];
+        let index = 0;
+        provider.getAssistantMessageKeys = async () =>
+            reads[Math.min(index++, reads.length - 1)];
+        provider.getLastResponse = async () => "old answer";
+        provider.sleep = async () => {};
+
+        const snapshot = await provider.captureResponseSnapshot();
+        check(
+            "Gemini 快照等键列表稳定后才返回",
+            snapshot.keys.length === 1 && index >= 4 && snapshot.text === "old answer",
+            "reads=" + index
         );
     }
 

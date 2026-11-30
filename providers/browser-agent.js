@@ -1132,7 +1132,14 @@ class BrowserAgent {
         let lastChangeTime = null;
         while (true) {
             if (!this.isPageAlive()) {
-                throw new Error("[" + this.name + "] page was closed while waiting for response");
+                // BrowserChat 子类有统一的"自愈 + 重发"钩子；裸 BrowserAgent 只做暴露错误。
+                if (typeof this.handlePageClosedWhileWaiting === "function") {
+                    await this.handlePageClosedWhileWaiting("waitForStableResponse");
+                } else {
+                    throw new Error(
+                        "[" + this.name + "] page was closed while waiting for response"
+                    );
+                }
             }
             const now = Date.now();
             if (now - startTime >= timeout) {

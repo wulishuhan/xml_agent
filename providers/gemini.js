@@ -355,7 +355,22 @@ class GeminiProvider extends BrowserChatProvider {
     // ------------------------------------------------------------
 
     async captureResponseSnapshot() {
-        const keys = await this.getAssistantMessageKeys();
+        // 会话刚恢复/刚导航时 Angular 还没把历史消息渲染完。此时立即抓快照会
+        // 拿到空列表，随后加载出来的旧回复就会被 waitForNewResponseKey 当成
+        // "这次的新回复"（真机里曾取到上一段任务的 stat.js 回复）。
+        // 等键列表连续稳定几次再快照，最多等约 2 秒。
+        let keys = await this.getAssistantMessageKeys();
+        let stable = 0;
+        for (let i = 0; i < 10 && stable < 3; i++) {
+            await this.sleep(200);
+            const next = await this.getAssistantMessageKeys();
+            if (next.length === keys.length && next.every((key, index) => key === keys[index])) {
+                stable += 1;
+            } else {
+                stable = 0;
+            }
+            keys = next;
+        }
 
         return {
             keys,
@@ -704,8 +719,10 @@ class GeminiProvider extends BrowserChatProvider {
         try {
             activeResponseKey = await this.waitForNewResponseKey(oldKeys);
         } catch (error) {
-            // "回复挂出来了但一直是空的"不能降级：再等一轮只会白耗一个超时
-            if (this.isEmptyResponseError(error)) {
+            // 两类错误不能被降级吞掉：
+            // 1. "回复挂出来了但一直是空的"——再等一轮只会白耗一个超时；
+            // 2. 页面在等待期间关闭/恢复——快照已作废，取到的都是旧会话回复。
+            if (this.isEmptyResponseError(error) || this.isPageUnavailableError(error)) {
                 throw error;
             }
 
@@ -720,8 +737,14 @@ class GeminiProvider extends BrowserChatProvider {
                 }
             }
 
-            if (!activeResponseKey && keys.length > 0) {
-                activeResponseKey = keys[keys.length - 1];
+            if (!activeResponseKey) {
+                // 页面上的键与发送前完全一致：拿到的只会是历史回复。
+                // 宁可让上层重试，也不能把旧回答当成这次执行的结果。
+                const error = new Error(
+                    "Gemini could not identify a new assistant response after send"
+                );
+                error.code = "NO_NEW_RESPONSE";
+                throw error;
             }
         }
 
