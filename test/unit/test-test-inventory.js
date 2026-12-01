@@ -40,7 +40,6 @@ const EXTRA = {
     "test/test-session-concurrency.js": "手工并发压测，会写真实会话目录，不放进离线套件",
     "test/test-electron-exe-fix.js":
         "会先删掉 release/win-unpacked 里的成品 exe 再复制一份，破坏性，不放进常规套件",
-    "test/check-migration-equivalence.js": "一次性迁移核对脚本，迁移完成后已失效",
 };
 
 /** npm script 里出现的 `node [--flag ...] <path>` 路径（.js 与 .mjs）。 */
