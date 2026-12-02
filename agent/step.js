@@ -93,13 +93,14 @@ async function runStep(agent, { prompt, providerErrorState }) {
             delay,
             reason: throttled ? "throttle" : "error",
         });
-        await sleep(delay);
         agent.emitEvent("provider.error", {
             step: agent.step,
             error: error.message,
             count: providerErrorState.count,
             max: providerErrorState.max,
         });
+        // 达到上限就是最后一步了，再睡一次退避/限流冷却纯属白等（默认限流 60s），
+        // 所以先判超限抛错，只有确实要重试时才等待。
         if (providerErrorState.count >= providerErrorState.max) {
             throw new Error(
                 "Provider failed " +
@@ -108,6 +109,7 @@ async function runStep(agent, { prompt, providerErrorState }) {
                     error.message
             );
         }
+        await sleep(delay);
         return {
             stop: false,
             prompt: getSendErrorPromptForProtocol(

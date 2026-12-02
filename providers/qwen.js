@@ -183,10 +183,9 @@ class QwenProvider extends BrowserChatProvider {
             await this.sleep(pollInterval);
         }
 
-        if (!lastState || lastState.stopVisible) {
-            return await stableFallback();
-        }
-
+        // 无论按钮状态是"明确结束"还是"超时/未观察到停止"，两个分支原本都走
+        // 同一个稳定等待：Qwen 的分段正文可能在按钮切换后才写完，不能因为按钮
+        // 消失就直接取文本。这里合并掉重复的分支，语义不变。
         return await stableFallback();
     }
 

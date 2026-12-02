@@ -228,6 +228,43 @@ async function main() {
     }
 
     // ------------------------------------------------------------
+    // 5b. 最后一次失败不再白等退避 / 限流冷却
+    // ------------------------------------------------------------
+    {
+        const state = { count: 2, max: 3 };
+        // 限流冷却设大，若仍然先 sleep 会明显拖慢测试，用耗时证明它被跳过。
+        const agent = makeAgent({
+            throttleCooldownMs: 3000,
+            retryJitter: 0,
+            provider: {
+                async send() {
+                    const error = new Error("EMPTY_RESPONSE");
+                    error.code = "EMPTY_RESPONSE";
+                    throw error;
+                },
+            },
+        });
+
+        const start = Date.now();
+        let thrown = null;
+        try {
+            await runStep(agent, { prompt: "PROMPT", providerErrorState: state });
+        } catch (error) {
+            thrown = error;
+        }
+        const elapsed = Date.now() - start;
+
+        check("达到上限仍抛错", thrown !== null);
+        check("最后一次失败不等待冷却", elapsed < 1000, "elapsed=" + elapsed + "ms");
+        check(
+            "重试事件仍记录了冷却值（只是不执行）",
+            agent.events.some(
+                (item) => item.type === "provider.retry" && item.data.delay >= 3000
+            )
+        );
+    }
+
+    // ------------------------------------------------------------
     // 6. 已停止：不再发送，直接返回终止
     // ------------------------------------------------------------
     {

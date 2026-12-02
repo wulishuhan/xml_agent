@@ -595,6 +595,25 @@ class BrowserAgent {
             return this.currentConversationId;
         }
     }
+    /**
+     * 只断开旧的 CDP 连接，不动 chromeProcess —— 自愈时浏览器进程本身可能还活着，
+     * 不能像 close() 那样把进程引用一起清掉。close() 失败不影响后续重连。
+     */
+    async closeStaleBrowserConnection() {
+        if (!this.browser) {
+            return;
+        }
+        const stale = this.browser;
+        this.browser = null;
+        try {
+            await stale.close();
+        } catch (error) {
+            console.warn(
+                "[" + this.name + "] Error closing stale browser connection: " + error.message
+            );
+        }
+    }
+
     async ensurePageAlive() {
         if (this.isPageAlive()) {
             return true;
@@ -624,6 +643,9 @@ class BrowserAgent {
                         return false;
                     }
                 }
+                // 页面已关闭时旧连接只是空壳，先断开再重连，避免每次自愈都遗留一个
+                // 未关闭的 CDP WebSocket 与事件监听器。
+                await self.closeStaleBrowserConnection();
                 self.browser = await self.connectCdp();
                 await self.ensurePage();
                 await self.waitForInput();
@@ -694,6 +716,7 @@ class BrowserAgent {
                     "CDP server not running at " + this.cdpUrl + " and autoStart is disabled"
                 );
             }
+            await this.closeStaleBrowserConnection();
             this.browser = await this.connectCdp();
             console.log(
                 "[" + this.name + "] Connected to CDP server (" + this.getBrowserLabel() + ")"
