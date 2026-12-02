@@ -266,6 +266,52 @@ const LONG_MESSAGE = "读取 package.json 的 version 字段，用一句话回�
         assert.strictEqual(calls.insertText.length, 3);
     });
 
+    // 12. lastOnly：只读取最后一条的 innerText，不遍历全部历史消息
+    check("lastOnly 只读取最后一条正文", () => {
+        let textReads = 0;
+        function countingMessage(bodyText) {
+            const body = {
+                get innerText() {
+                    textReads += 1;
+                    return bodyText;
+                },
+            };
+            return {
+                innerText: "ChatGPT 说：",
+                querySelector(selector) {
+                    return selector === BODY_SELECTOR ? body : null;
+                },
+            };
+        }
+
+        const doc = makeDocument({
+            [NEW_SELECTOR]: [
+                countingMessage("旧 1"),
+                countingMessage("旧 2"),
+                countingMessage("最新"),
+            ],
+        });
+
+        const result = readAssistantMessages(ASSISTANT_MESSAGE_SELECTORS, doc, true);
+        assert.deepStrictEqual(result, ["最新"]);
+        assert.strictEqual(textReads, 1);
+    });
+
+    check("lastOnly 空列表返回空数组", () => {
+        const doc = makeDocument({ [NEW_SELECTOR]: [] });
+        assert.deepStrictEqual(readAssistantMessages(ASSISTANT_MESSAGE_SELECTORS, doc, true), []);
+    });
+
+    check("不传 lastOnly 时仍返回全部消息（默认行为不变）", () => {
+        const doc = makeDocument({
+            [NEW_SELECTOR]: [
+                makeMessage("ChatGPT 说：1", "1"),
+                makeMessage("ChatGPT 说：2", "2"),
+            ],
+        });
+        assert.deepStrictEqual(readAssistantMessages(ASSISTANT_MESSAGE_SELECTORS, doc), ["1", "2"]);
+    });
+
     console.log("");
     console.log("Total: " + pass + "/" + total);
 

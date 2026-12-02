@@ -9,6 +9,25 @@ const GLM_CONVERSATION_PATTERN = new RegExp("/(?:c|s)/([0-9a-zA-Z-]+)");
 const RESPONSE_SELECTOR = ".chat-assistant";
 
 /**
+页面内读取 GLM 折叠思考块与工具轨迹的活动签名。必须自包含（会被序列化送进页面）。
+*/
+function readGlmThinkingSignature(element) {
+    const parts = [];
+
+    [".thinking-chain-container", ".toolCallTrace"].forEach((selector) => {
+        const node = element.querySelector(selector);
+
+        if (node) {
+            parts.push((node.textContent || "").replace(/\s+/g, ""));
+        }
+    });
+
+    const text = parts.join("|");
+
+    return text.length + ":" + text.slice(-40);
+}
+
+/**
  * 识别被误挂到 React children 上的 Tailwind className 串。
  * 这些串是按钮/图标的样式类名，不是模型正文；典型特征是多个短横线类名
  * 加 hover:/focus: 变体，且不含中日韩文字。
@@ -131,52 +150,11 @@ class GlmProvider extends BrowserChatProvider {
     所以稳定键 = 下标 + 文本摘要，复用发生时键会跟着变。
     */
     async getAssistantMessageKeys() {
-        if (!this.isPageAlive()) {
-            return [];
-        }
-
-        try {
-            const messages = this.page.locator(RESPONSE_SELECTOR);
-            return await messages.evaluateAll((elements) =>
-                elements.map((element, index) => {
-                    const text = (element.textContent || "").trim();
-                    const hash = text.length + ":" + text.substring(0, 100);
-                    return "glm:" + index + ":" + hash;
-                })
-            );
-        } catch (error) {
-            return [];
-        }
+        return this.getTextHashKeys(RESPONSE_SELECTOR, "glm:");
     }
 
     async getAssistantIndexByKey(key) {
-        if (!key || !key.startsWith("glm:")) {
-            return -1;
-        }
-
-        try {
-            const parts = key.split(":");
-            const index = parseInt(parts[1], 10);
-
-            if (isNaN(index) || index < 0) {
-                return -1;
-            }
-
-            const messages = this.page.locator(RESPONSE_SELECTOR);
-            const count = await messages.count();
-
-            if (index >= count) {
-                return -1;
-            }
-
-            return index;
-        } catch (error) {
-            // -1 的语义是"定位不到这条回复"，上层会退化成读最后一条。
-            // 但如果是选择器/页面本身出错，退化会读到别人的回复，所以必须留痕。
-            console.warn("[GLM] failed to locate assistant message by key: " + error.message);
-        }
-
-        return -1;
+        return this.getIndexFromPrefixedKey(key, "glm:", RESPONSE_SELECTOR);
     }
 
     async buildFromDom(index) {
@@ -221,37 +199,7 @@ class GlmProvider extends BrowserChatProvider {
     空回复计时会随之重置，避免把正常的长思考误判成失败。
     */
     async getPendingSignature(key) {
-        if (!this.isPageAlive()) {
-            return "";
-        }
-
-        const index = await this.getAssistantIndexByKey(key);
-
-        if (index < 0) {
-            return "";
-        }
-
-        try {
-            const message = this.page.locator(RESPONSE_SELECTOR).nth(index);
-
-            return await message.evaluate((element) => {
-                const parts = [];
-
-                [".thinking-chain-container", ".toolCallTrace"].forEach((selector) => {
-                    const node = element.querySelector(selector);
-
-                    if (node) {
-                        parts.push((node.textContent || "").replace(/\s+/g, ""));
-                    }
-                });
-
-                const text = parts.join("|");
-
-                return text.length + ":" + text.slice(-40);
-            });
-        } catch (error) {
-            return "";
-        }
+        return this.getPendingSignatureByLocator(key, RESPONSE_SELECTOR, readGlmThinkingSignature);
     }
 
     /**
@@ -281,52 +229,7 @@ class GlmProvider extends BrowserChatProvider {
     }
 
     async extractOne(index) {
-        if (!this.isPageAlive()) {
-            return "";
-        }
-
-        try {
-            const messages = this.page.locator(RESPONSE_SELECTOR);
-            const count = await messages.count();
-
-            if (index < 0 || index >= count) {
-                return "";
-            }
-
-            // 优先 DOM 重建：fiber 上可能还是上一次渲染的数据
-            const domText = await this.buildFromDom(index);
-
-            if (domText && domText.trim()) {
-                const jsonFromDom = extractJsonActionCandidate(domText);
-
-                if (jsonFromDom) {
-                    return balanceMarkdownFences(jsonFromDom);
-                }
-
-                return balanceMarkdownFences(domText);
-            }
-
-            const message = messages.nth(index);
-            const fiberCandidates = await this.extractFromReactFiber(message);
-
-            for (const candidate of fiberCandidates) {
-                const json = extractJsonActionCandidate(candidate.value);
-
-                if (json) {
-                    return balanceMarkdownFences(json);
-                }
-            }
-
-            for (const candidate of fiberCandidates) {
-                if (candidate.value && candidate.value.length >= 40) {
-                    return balanceMarkdownFences(candidate.value);
-                }
-            }
-
-            return "";
-        } catch (error) {
-            return "";
-        }
+        return this.extractOneShared(index, RESPONSE_SELECTOR);
     }
 
     async getLastResponse() {
@@ -352,20 +255,7 @@ class GlmProvider extends BrowserChatProvider {
     元素复用检测：条数没变但最后一条的摘要变了，说明这条消息被原地改写。
     */
     async detectReusedResponseKey(oldKeys, currentKeys) {
-        if (currentKeys.length !== oldKeys.length) {
-            return null;
-        }
-
-        const lastOldKey = oldKeys[oldKeys.length - 1];
-        const lastNewKey = currentKeys[currentKeys.length - 1];
-
-        if (!lastOldKey || !lastNewKey || lastOldKey === lastNewKey) {
-            return null;
-        }
-
-        const response = await this.getResponseByKey(lastNewKey);
-
-        return response && response.trim() ? lastNewKey : null;
+        return this.detectReusedByLastKey(oldKeys, currentKeys);
     }
 
     // ------------------------------------------------------------
@@ -373,12 +263,7 @@ class GlmProvider extends BrowserChatProvider {
     // ------------------------------------------------------------
 
     async captureResponseSnapshot() {
-        const keys = await this.getAssistantMessageKeys();
-        return {
-            keys,
-            count: keys.length,
-            text: await this.getLastResponse(),
-        };
+        return this.buildKeySnapshot(await this.getAssistantMessageKeys());
     }
 
     /** 三级降级提交：发送按钮 → 键盘回车 → 输入元素回车。 */
@@ -435,40 +320,7 @@ class GlmProvider extends BrowserChatProvider {
     再从键列表里找出与发送前不同的那一条。
     */
     async collectResponse(before) {
-        const oldKeys = before.keys || [];
-        let activeResponseKey = null;
-
-        try {
-            activeResponseKey = await this.waitForNewResponseKey(oldKeys);
-        } catch (error) {
-            // "回复挂出来了但一直是空的"不能降级：再等一轮只会白耗一个超时。
-            if (this.isEmptyResponseError(error)) {
-                throw error;
-            }
-
-            await this.waitForResponseStart(before.count, before.text);
-
-            const keys = await this.getAssistantMessageKeys();
-
-            for (let i = 0; i < keys.length; i++) {
-                if (i >= oldKeys.length || keys[i] !== oldKeys[i]) {
-                    activeResponseKey = keys[i];
-                    break;
-                }
-            }
-
-            if (!activeResponseKey && keys.length > 0) {
-                activeResponseKey = keys[keys.length - 1];
-            }
-        }
-
-        return this.waitForFinalResponse(() => {
-            if (!activeResponseKey) {
-                return this.getLastResponse();
-            }
-
-            return this.getResponseByKey(activeResponseKey);
-        });
+        return this.collectResponseByKey(before, { fallbackToLast: true });
     }
 
     /**

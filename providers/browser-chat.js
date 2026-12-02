@@ -1,5 +1,6 @@
 const { BrowserAgent } = require("./browser-agent");
 const { collectFiberCandidates } = require("./dom/fiber");
+const { balanceMarkdownFences, extractJsonActionCandidate } = require("./markdown-fence-utils");
 
 const DEFAULT_CONVERSATION_PATTERN = new RegExp("/c/([0-9a-zA-Z-]+)");
 const TRAILING_SLASH_PATTERN = new RegExp("/+$");
@@ -316,6 +317,19 @@ class BrowserChatProvider extends BrowserAgent {
     }
 
     /**
+    用稳定键识别回复的平台，快照返回体的公共组装：
+    键列表 → 条数 → 末尾文本。各平台只负责先把 keys 准备好（是否需要稳定等待、
+    是否清 activeKey 由自己决定）。
+    */
+    async buildKeySnapshot(keys) {
+        return {
+            keys,
+            count: keys.length,
+            text: await this.getLastResponse(),
+        };
+    }
+
+    /**
     默认提交方式：回车。点击式/多级降级的平台覆盖它。
     实现方在"所有方式都失败"时必须抛错，不能静默返回。
     */
@@ -347,6 +361,86 @@ class BrowserChatProvider extends BrowserAgent {
         return this.waitForFinalResponse(() => this.getLastResponse());
     }
 
+    /**
+    用稳定键收集回复的模板方法。三平台骨架完全一致，差异只在键检测失败后的
+    兜底策略，因此用参数表达，避免三份实现各自漂移：
+
+    - noNewKeyPolicy："throw"（Gemini：拿不到新键一律报错，绝不读旧回复）
+    - fallbackToLast：true（GLM：没找到变化键时退回最后一条）
+    - emptyFallback：true（DeepSeek：没有键时返回空串，交给上层重试；默认读最后一条）
+    - storeKeyOnProvider：true（DeepSeek：把活动键记到 this.activeResponseKey）
+    */
+    async collectResponseByKey(before, options = {}) {
+        const {
+            noNewKeyPolicy = "last",
+            fallbackToLast = false,
+            emptyFallback = false,
+            storeKeyOnProvider = false,
+            noNewKeyMessage = "",
+            rethrowPageUnavailable = false,
+            useIncludesForNewKey = false,
+        } = options;
+        const oldKeys = before.keys || [];
+        let activeResponseKey = null;
+
+        try {
+            activeResponseKey = await this.waitForNewResponseKey(oldKeys);
+        } catch (error) {
+            // 空回复 / 页面不可用必须原样抛：再等一轮只会白耗超时，
+            // 或把会话里的旧回复当成这次结果。
+            if (
+                this.isEmptyResponseError(error) ||
+                (rethrowPageUnavailable && this.isPageUnavailableError(error))
+            ) {
+                throw error;
+            }
+
+            await this.waitForResponseStart(before.count, before.text);
+            const keys = await this.getAssistantMessageKeys();
+
+            if (useIncludesForNewKey) {
+                // 虚拟列表的键是内容摘要，可能整体平移；按值找第一个不在旧列表里的即可。
+                for (const key of keys) {
+                    if (!oldKeys.includes(key)) {
+                        activeResponseKey = key;
+                        break;
+                    }
+                }
+            } else {
+                for (let i = 0; i < keys.length; i++) {
+                    if (i >= oldKeys.length || keys[i] !== oldKeys[i]) {
+                        activeResponseKey = keys[i];
+                        break;
+                    }
+                }
+            }
+
+            if (!activeResponseKey && fallbackToLast && keys.length > 0) {
+                activeResponseKey = keys[keys.length - 1];
+            }
+
+            if (!activeResponseKey && noNewKeyPolicy === "throw") {
+                const error = new Error(
+                    noNewKeyMessage || this.name + " could not identify a new assistant response after send"
+                );
+                error.code = "NO_NEW_RESPONSE";
+                throw error;
+            }
+        }
+
+        if (storeKeyOnProvider) {
+            this.activeResponseKey = activeResponseKey;
+        }
+
+        return this.waitForFinalResponse(() => {
+            if (!activeResponseKey) {
+                return emptyFallback ? "" : this.getLastResponse();
+            }
+
+            return this.getResponseByKey(activeResponseKey);
+        });
+    }
+
     // ------------------------------------------------------------
     // 稳定键（虚拟列表 / 元素复用场景）
     // ------------------------------------------------------------
@@ -361,6 +455,29 @@ class BrowserChatProvider extends BrowserAgent {
     */
     async getPendingSignature(key) {
         return "";
+    }
+
+    /**
+    Gemini / GLM 共用的活动签名骨架：按稳定键定位节点 → 在节点上执行平台提供的
+    页面内回调。回调必须是自包含的（不能引用模块作用域），由 Playwright 序列化送进页面；
+    基类只负责"定位 + 调用 + 异常兜底"，签名的具体算法留给各平台。
+    */
+    async getPendingSignatureByLocator(key, responseSelector, signatureFn) {
+        if (!this.isPageAlive()) {
+            return "";
+        }
+
+        const index = await this.getAssistantIndexByKey(key);
+
+        if (index < 0) {
+            return "";
+        }
+
+        try {
+            return await this.page.locator(responseSelector).nth(index).evaluate(signatureFn);
+        } catch (error) {
+            return "";
+        }
     }
 
     /**
@@ -445,10 +562,31 @@ class BrowserChatProvider extends BrowserAgent {
     }
 
     /**
-    默认不做元素复用检测。Svelte 类页面（如 GLM）会复用 DOM 节点，覆盖此方法。
+    默认不做元素复用检测。Svelte/Angular 类页面会复用 DOM 节点，覆盖此方法。
     */
     async detectReusedResponseKey(oldKeys, currentKeys) {
         return null;
+    }
+
+    /**
+    Gemini / GLM 共用的复用检测：条数没变但最后一条键变了，且该条已能读出正文，
+    说明旧节点被原地改写成这次的新回复。各平台只保留一行委托。
+    */
+    async detectReusedByLastKey(oldKeys, currentKeys) {
+        if (currentKeys.length !== oldKeys.length) {
+            return null;
+        }
+
+        const lastOldKey = oldKeys[oldKeys.length - 1];
+        const lastNewKey = currentKeys[currentKeys.length - 1];
+
+        if (!lastOldKey || !lastNewKey || lastOldKey === lastNewKey) {
+            return null;
+        }
+
+        const response = await this.getResponseByKey(lastNewKey);
+
+        return response && response.trim() ? lastNewKey : null;
     }
 
     /**
@@ -458,6 +596,56 @@ class BrowserChatProvider extends BrowserAgent {
     */
     isEmptyResponseError(error) {
         return !!error && error.code === EMPTY_RESPONSE_CODE;
+    }
+
+    /**
+    Gemini / GLM 共用的稳定键：前缀 + 下标 + 文本摘要（前 100 字）。
+    Angular/Svelte 原地重建节点时文本摘要会变，键随之变化。
+    */
+    async getTextHashKeys(responseSelector, prefix) {
+        if (!this.isPageAlive()) {
+            return [];
+        }
+
+        try {
+            return await this.page.locator(responseSelector).evaluateAll(
+                (elements, keyPrefix) =>
+                    elements.map((element, index) => {
+                        const text = (element.textContent || "").trim();
+                        const hash = text.length + ":" + text.substring(0, 100);
+                        return keyPrefix + index + ":" + hash;
+                    }),
+                prefix
+            );
+        } catch (error) {
+            return [];
+        }
+    }
+
+    /**
+    与 getTextHashKeys 配套的键 → 索引解析：校验前缀后取冒号后的下标，
+    再确认仍在消息列表范围内。
+    */
+    async getIndexFromPrefixedKey(key, prefix, responseSelector) {
+        if (!key || !key.startsWith(prefix)) {
+            return -1;
+        }
+
+        try {
+            const index = parseInt(key.split(":")[1], 10);
+
+            if (isNaN(index) || index < 0) {
+                return -1;
+            }
+
+            const count = await this.page.locator(responseSelector).count();
+
+            return index >= count ? -1 : index;
+        } catch (error) {
+            console.warn("[" + this.name + "] failed to locate assistant message by key: " + error.message);
+        }
+
+        return -1;
     }
 
     /**
@@ -520,6 +708,66 @@ class BrowserChatProvider extends BrowserAgent {
         }
 
         return null;
+    }
+
+    // ------------------------------------------------------------
+    // 单条回复提取：DOM 优先、fiber 兜底
+    // ------------------------------------------------------------
+
+    /**
+    Gemini / GLM / DeepSeek 共用的 extractOne 骨架。
+    平台差异只有两点，都作为参数/钩子传入：
+    - responseSelector：助手回复的 DOM 选择器；
+    - buildFromDom(index)：各平台自己的 DOM→正文重建（Gemini/GLM 有短缓存）；
+    - extractFromReactFiber：基类默认三向 BFS，Qwen 覆盖为窄遍历。
+    */
+    async extractOneShared(index, responseSelector) {
+        if (!this.isPageAlive()) {
+            return "";
+        }
+
+        try {
+            const messages = this.page.locator(responseSelector);
+            const count = await messages.count();
+
+            if (index < 0 || index >= count) {
+                return "";
+            }
+
+            // 优先 DOM 重建：fiber 上可能还是上一次渲染的数据
+            const domText = await this.buildFromDom(index);
+
+            if (domText && domText.trim()) {
+                const jsonFromDom = extractJsonActionCandidate(domText);
+
+                if (jsonFromDom) {
+                    return balanceMarkdownFences(jsonFromDom);
+                }
+
+                return balanceMarkdownFences(domText);
+            }
+
+            const message = messages.nth(index);
+            const fiberCandidates = await this.extractFromReactFiber(message);
+
+            for (const candidate of fiberCandidates) {
+                const json = extractJsonActionCandidate(candidate.value);
+
+                if (json) {
+                    return balanceMarkdownFences(json);
+                }
+            }
+
+            for (const candidate of fiberCandidates) {
+                if (candidate.value && candidate.value.length >= 40) {
+                    return balanceMarkdownFences(candidate.value);
+                }
+            }
+
+            return "";
+        } catch (error) {
+            return "";
+        }
     }
 
     // ------------------------------------------------------------

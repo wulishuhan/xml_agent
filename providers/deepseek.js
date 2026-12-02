@@ -93,22 +93,21 @@ class DeepSeekProvider extends BrowserChatProvider {
             return -1;
         }
         try {
-            const messages = this.page.locator(RESPONSE_SELECTOR);
-            const count = await messages.count();
-            for (let index = 0; index < count; index++) {
-                const currentKey = await messages
-                    .nth(index)
-                    .evaluate((element) => {
-                        const item = element.closest("[data-virtual-list-item-key]");
-                        return item
-                            ? String(item.getAttribute("data-virtual-list-item-key"))
-                            : null;
-                    })
-                    .catch(() => null);
-                if (currentKey === String(key)) {
-                    return index;
+            // 原先逐条 nth(index).evaluate()：50 条消息就是 50 次串行 CDP 往返，
+            // 而这个函数在每秒的轮询里被反复调用。改成一次 evaluateAll 把键全部取回，
+            // 键语义保持不变（无虚拟键的元素返回 null，不匹配任何键）。
+            return await this.page.locator(RESPONSE_SELECTOR).evaluateAll((elements, wanted) => {
+                for (let index = 0; index < elements.length; index++) {
+                    const item = elements[index].closest("[data-virtual-list-item-key]");
+                    const currentKey = item
+                        ? String(item.getAttribute("data-virtual-list-item-key"))
+                        : null;
+                    if (currentKey === wanted) {
+                        return index;
+                    }
                 }
-            }
+                return -1;
+            }, String(key));
         } catch (error) {
             // -1 会让上层退化成"读最后一条回复"；若因为选择器失效，
             // 退化的结果可能是另一条消息，因此这里不能静默。
@@ -302,40 +301,7 @@ class DeepSeekProvider extends BrowserChatProvider {
     }
 
     async extractOne(index) {
-        if (!this.isPageAlive()) {
-            return "";
-        }
-        try {
-            const messages = this.page.locator(RESPONSE_SELECTOR);
-            const count = await messages.count();
-            if (index < 0 || index >= count) {
-                return "";
-            }
-            const domText = await this.buildFromDom(index);
-            if (domText && domText.trim()) {
-                const jsonFromDom = extractJsonActionCandidate(domText);
-                if (jsonFromDom) {
-                    return balanceMarkdownFences(jsonFromDom);
-                }
-                return balanceMarkdownFences(domText);
-            }
-            const message = messages.nth(index);
-            const fiberCandidates = await this.extractFromReactFiber(message);
-            for (const candidate of fiberCandidates) {
-                const json = extractJsonActionCandidate(candidate.value);
-                if (json) {
-                    return balanceMarkdownFences(json);
-                }
-            }
-            for (const candidate of fiberCandidates) {
-                if (candidate.value && candidate.value.length >= 40) {
-                    return balanceMarkdownFences(candidate.value);
-                }
-            }
-            return "";
-        } catch (error) {
-            return "";
-        }
+        return this.extractOneShared(index, RESPONSE_SELECTOR);
     }
 
     async getLastResponse() {
@@ -367,12 +333,7 @@ class DeepSeekProvider extends BrowserChatProvider {
     /** 发送前同时记录稳定键列表：虚拟列表会回收节点，只比下标不可靠。 */
     async captureResponseSnapshot() {
         this.activeResponseKey = null;
-        const keys = await this.getAssistantMessageKeys();
-        return {
-            keys,
-            count: keys.length,
-            text: await this.getLastResponse(),
-        };
+        return this.buildKeySnapshot(await this.getAssistantMessageKeys());
     }
 
     /**
@@ -429,31 +390,10 @@ class DeepSeekProvider extends BrowserChatProvider {
     并从中反推出一个可用的键。
     */
     async collectResponse(before) {
-        const oldKeys = before.keys || [];
-
-        try {
-            this.activeResponseKey = await this.waitForNewResponseKey(oldKeys);
-        } catch (error) {
-            // 空回复要原样抛出，让上层重试，而不是在这里再等一轮超时。
-            if (this.isEmptyResponseError(error)) {
-                throw error;
-            }
-
-            await this.waitForResponseStart(before.count, before.text);
-            const keys = await this.getAssistantMessageKeys();
-            for (const key of keys) {
-                if (!oldKeys.includes(key)) {
-                    this.activeResponseKey = key;
-                    break;
-                }
-            }
-        }
-
-        return this.waitForFinalResponse(() => {
-            if (!this.activeResponseKey) {
-                return "";
-            }
-            return this.getResponseByKey(this.activeResponseKey);
+        return this.collectResponseByKey(before, {
+            useIncludesForNewKey: true,
+            emptyFallback: true,
+            storeKeyOnProvider: true,
         });
     }
 

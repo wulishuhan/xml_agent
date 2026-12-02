@@ -1,6 +1,6 @@
 const { BrowserChatProvider } = require("./browser-chat");
 const { renderGeminiMessage } = require("./dom/gemini-message");
-const { balanceMarkdownFences, extractJsonActionCandidate } = require("./markdown-fence-utils");
+const { balanceMarkdownFences } = require("./markdown-fence-utils");
 
 // 会话地址：https://gemini.google.com/app/<id>
 // id 目前是 16 位十六进制，但官方改过一次格式，所以放宽到 8 位以上字母数字。
@@ -8,6 +8,25 @@ const GEMINI_CONVERSATION_PATTERN = new RegExp("/app/([0-9a-zA-Z_-]{8,})");
 
 // 每条助手回复都渲染成一个 <model-response> 自定义元素
 const RESPONSE_SELECTOR = "model-response";
+
+/**
+页面内读取 Gemini 思考块的活动签名。必须自包含（会被序列化送进页面），
+不能引用任何模块级变量。
+*/
+function readGeminiThinkingSignature(element) {
+    const node =
+        element.querySelector("model-thoughts") ||
+        element.querySelector(".thoughts") ||
+        element.querySelector(".thinking");
+
+    if (!node) {
+        return "";
+    }
+
+    const text = (node.textContent || "").replace(/\s+/g, "");
+
+    return text.length + ":" + text.slice(-40);
+}
 
 const PROFILE = {
     // 只写到站点根：新会话由站点自己跳到 /app，
@@ -151,46 +170,11 @@ class GeminiProvider extends BrowserChatProvider {
     于是"条数没变但最后一条换了内容"也能被识别成新回复。
     */
     async getAssistantMessageKeys() {
-        if (!this.isPageAlive()) {
-            return [];
-        }
-
-        try {
-            return await this.page.locator(RESPONSE_SELECTOR).evaluateAll((elements) =>
-                elements.map((element, index) => {
-                    const text = (element.textContent || "").trim();
-                    const hash = text.length + ":" + text.substring(0, 100);
-                    return "gemini:" + index + ":" + hash;
-                })
-            );
-        } catch (error) {
-            return [];
-        }
+        return this.getTextHashKeys(RESPONSE_SELECTOR, "gemini:");
     }
 
     async getAssistantIndexByKey(key) {
-        if (!key || !key.startsWith("gemini:")) {
-            return -1;
-        }
-
-        try {
-            const index = parseInt(key.split(":")[1], 10);
-
-            if (isNaN(index) || index < 0) {
-                return -1;
-            }
-
-            const messages = this.page.locator(RESPONSE_SELECTOR);
-            const count = await messages.count();
-
-            return index >= count ? -1 : index;
-        } catch (error) {
-            // -1 会让上层退化到"读最后一条"；若因为选择器失效，
-            // 拿到的是别人的回复，所以这里不能静默。
-            console.warn("[Gemini] failed to locate assistant message by key: " + error.message);
-        }
-
-        return -1;
+        return this.getIndexFromPrefixedKey(key, "gemini:", RESPONSE_SELECTOR);
     }
 
     async buildFromDom(index) {
@@ -232,85 +216,11 @@ class GeminiProvider extends BrowserChatProvider {
     避免把正常的长思考误判成失败。
     */
     async getPendingSignature(key) {
-        if (!this.isPageAlive()) {
-            return "";
-        }
-
-        const index = await this.getAssistantIndexByKey(key);
-
-        if (index < 0) {
-            return "";
-        }
-
-        try {
-            return await this.page
-                .locator(RESPONSE_SELECTOR)
-                .nth(index)
-                .evaluate((element) => {
-                    const node =
-                        element.querySelector("model-thoughts") ||
-                        element.querySelector(".thoughts") ||
-                        element.querySelector(".thinking");
-
-                    if (!node) {
-                        return "";
-                    }
-
-                    const text = (node.textContent || "").replace(/\s+/g, "");
-
-                    return text.length + ":" + text.slice(-40);
-                });
-        } catch (error) {
-            return "";
-        }
+        return this.getPendingSignatureByLocator(key, RESPONSE_SELECTOR, readGeminiThinkingSignature);
     }
 
     async extractOne(index) {
-        if (!this.isPageAlive()) {
-            return "";
-        }
-
-        try {
-            const messages = this.page.locator(RESPONSE_SELECTOR);
-            const count = await messages.count();
-
-            if (index < 0 || index >= count) {
-                return "";
-            }
-
-            const domText = await this.buildFromDom(index);
-
-            if (domText && domText.trim()) {
-                const jsonFromDom = extractJsonActionCandidate(domText);
-
-                if (jsonFromDom) {
-                    return balanceMarkdownFences(jsonFromDom);
-                }
-
-                return balanceMarkdownFences(domText);
-            }
-
-            const message = messages.nth(index);
-            const fiberCandidates = await this.extractFromReactFiber(message);
-
-            for (const candidate of fiberCandidates) {
-                const json = extractJsonActionCandidate(candidate.value);
-
-                if (json) {
-                    return balanceMarkdownFences(json);
-                }
-            }
-
-            for (const candidate of fiberCandidates) {
-                if (candidate.value && candidate.value.length >= 40) {
-                    return balanceMarkdownFences(candidate.value);
-                }
-            }
-
-            return "";
-        } catch (error) {
-            return "";
-        }
+        return this.extractOneShared(index, RESPONSE_SELECTOR);
     }
 
     async getLastResponse() {
@@ -334,20 +244,7 @@ class GeminiProvider extends BrowserChatProvider {
 
     /** 元素复用检测：条数没变但最后一条的摘要变了，说明这条被原地改写。 */
     async detectReusedResponseKey(oldKeys, currentKeys) {
-        if (currentKeys.length !== oldKeys.length) {
-            return null;
-        }
-
-        const lastOldKey = oldKeys[oldKeys.length - 1];
-        const lastNewKey = currentKeys[currentKeys.length - 1];
-
-        if (!lastOldKey || !lastNewKey || lastOldKey === lastNewKey) {
-            return null;
-        }
-
-        const response = await this.getResponseByKey(lastNewKey);
-
-        return response && response.trim() ? lastNewKey : null;
+        return this.detectReusedByLastKey(oldKeys, currentKeys);
     }
 
     // ------------------------------------------------------------
@@ -372,11 +269,7 @@ class GeminiProvider extends BrowserChatProvider {
             keys = next;
         }
 
-        return {
-            keys,
-            count: keys.length,
-            text: await this.getLastResponse(),
-        };
+        return this.buildKeySnapshot(keys);
     }
 
     /** 三级降级提交：关掉遮挡弹窗 → 发送按钮 → 聚焦后回车。 */
@@ -628,12 +521,23 @@ class GeminiProvider extends BrowserChatProvider {
                 return editable ? editable.innerText || "" : "";
             });
 
+        // readComposer 会被 waitForInputClear 每 200ms 调用一次。用可取消的定时器，
+        // 避免 read() 早已返回后仍挂着一个 10s 定时器，长会话里累积成几十个悬挂 Promise。
+        let timeoutId = null;
+        const timeout = new Promise((resolve) => {
+            timeoutId = setTimeout(() => resolve(null), 10000);
+        });
+
         try {
-            const value = await Promise.race([read(), this.sleep(10000).then(() => null)]);
+            const value = await Promise.race([read(), timeout]);
 
             return typeof value === "string" ? value : "";
         } catch (error) {
             return "";
+        } finally {
+            if (timeoutId !== null) {
+                clearTimeout(timeoutId);
+            }
         }
     }
 
@@ -713,47 +617,11 @@ class GeminiProvider extends BrowserChatProvider {
     再从键列表里找出与发送前不同的那一条。
     */
     async collectResponse(before) {
-        const oldKeys = before.keys || [];
-        let activeResponseKey = null;
-
-        try {
-            activeResponseKey = await this.waitForNewResponseKey(oldKeys);
-        } catch (error) {
-            // 两类错误不能被降级吞掉：
-            // 1. "回复挂出来了但一直是空的"——再等一轮只会白耗一个超时；
-            // 2. 页面在等待期间关闭/恢复——快照已作废，取到的都是旧会话回复。
-            if (this.isEmptyResponseError(error) || this.isPageUnavailableError(error)) {
-                throw error;
-            }
-
-            await this.waitForResponseStart(before.count, before.text);
-
-            const keys = await this.getAssistantMessageKeys();
-
-            for (let i = 0; i < keys.length; i++) {
-                if (i >= oldKeys.length || keys[i] !== oldKeys[i]) {
-                    activeResponseKey = keys[i];
-                    break;
-                }
-            }
-
-            if (!activeResponseKey) {
-                // 页面上的键与发送前完全一致：拿到的只会是历史回复。
-                // 宁可让上层重试，也不能把旧回答当成这次执行的结果。
-                const error = new Error(
-                    "Gemini could not identify a new assistant response after send"
-                );
-                error.code = "NO_NEW_RESPONSE";
-                throw error;
-            }
-        }
-
-        return this.waitForFinalResponse(() => {
-            if (!activeResponseKey) {
-                return this.getLastResponse();
-            }
-
-            return this.getResponseByKey(activeResponseKey);
+        // 页面键与发送前完全一致时宁可报错，也不能把历史回复当成这次结果。
+        return this.collectResponseByKey(before, {
+            noNewKeyPolicy: "throw",
+            noNewKeyMessage: "Gemini could not identify a new assistant response after send",
+            rethrowPageUnavailable: true,
         });
     }
 

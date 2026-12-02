@@ -989,6 +989,359 @@ async function main() {
         );
     }
 
+    // ------------------------------------------------------------
+    // collectResponseByKey：三平台兜底策略差异
+    // ------------------------------------------------------------
+    {
+        // GLM：键检测失败但列表里有键时，退回最后一条
+        const provider = make(GlmProvider);
+        provider.isPageAlive = () => true;
+        provider.waitForNewResponseKey = async () => {
+            throw new Error("key detection failed");
+        };
+        provider.waitForResponseStart = async () => {};
+        provider.getAssistantMessageKeys = async () => ["glm:0:a", "glm:1:b"];
+        provider.waitForFinalResponse = async (getResponse) => getResponse();
+        provider.getResponseByKey = async (key) => "answer for " + key;
+
+        const value = await provider.collectResponse({ keys: ["glm:0:a"], count: 1, text: "old" });
+        check("GLM 键检测失败后退回最后一条", value === "answer for glm:1:b", value);
+    }
+
+    {
+        // DeepSeek：没找到新键时返回空串并把活动键记到 provider
+        const provider = make(DeepSeekProvider);
+        provider.isPageAlive = () => true;
+        provider.waitForNewResponseKey = async () => {
+            throw new Error("key detection failed");
+        };
+        provider.waitForResponseStart = async () => {};
+        provider.getAssistantMessageKeys = async () => ["k0", "k1"];
+        provider.waitForFinalResponse = async (getResponse) => getResponse();
+        provider.getResponseByKey = async (key) => "answer for " + key;
+
+        // 降级时按"值不在旧列表里"找到 k1，并记录到 provider 供后续分段续读使用
+        const value = await provider.collectResponse({ keys: ["k0"], count: 1, text: "old" });
+        check("DeepSeek 降级时按值找到新键", provider.activeResponseKey === "k1");
+        check("DeepSeek 找到新键时取到该键的回复", value === "answer for k1", value);
+
+        // 真的一个键都没找到时返回空串（不做 fallbackToLast，避免读到旧回复）
+        const provider2 = make(DeepSeekProvider);
+        provider2.isPageAlive = () => true;
+        provider2.waitForNewResponseKey = async () => {
+            throw new Error("key detection failed");
+        };
+        provider2.waitForResponseStart = async () => {};
+        provider2.getAssistantMessageKeys = async () => ["k0"];
+        provider2.waitForFinalResponse = async (getResponse) => getResponse();
+        const value2 = await provider2.collectResponse({ keys: ["k0"], count: 1, text: "old" });
+        check("DeepSeek 完全没有新键时返回空串", value2 === "");
+    }
+
+    // ------------------------------------------------------------
+    // 上提的公共 helper：文本摘要键 / 前缀索引 / 复用检测 / 快照组装
+    // ------------------------------------------------------------
+    {
+        const provider = make(GeminiProvider);
+        provider.isPageAlive = () => true;
+        provider.page = {
+            locator: (selector) => ({
+                evaluateAll: async (fn, prefix) =>
+                    fn(
+                        [
+                            { textContent: "  hello  " },
+                            { textContent: "world" },
+                        ],
+                        prefix
+                    ),
+                count: async () => 2,
+            }),
+        };
+
+        const keys = await provider.getTextHashKeys("x", "gemini:");
+        check("文本摘要键带平台前缀", keys.length === 2 && keys[0].startsWith("gemini:0:"));
+        check("文本摘要键压缩空白", keys[0].indexOf("hello") !== -1);
+        check("合法前缀键解析出索引", (await provider.getIndexFromPrefixedKey(keys[1], "gemini:", "x")) === 1);
+        check("错误前缀返回 -1", (await provider.getIndexFromPrefixedKey("glm:0:x", "gemini:", "x")) === -1);
+        check("越界索引返回 -1", (await provider.getIndexFromPrefixedKey("gemini:9:x", "gemini:", "x")) === -1);
+    }
+
+    {
+        const provider = make(GeminiProvider);
+        provider.isPageAlive = () => true;
+        provider.getResponseByKey = async () => "new answer";
+        check(
+            "复用检测：条数不变但末键变化则判定复用",
+            (await provider.detectReusedByLastKey(["gemini:0:a"], ["gemini:0:b"])) === "gemini:0:b"
+        );
+        check(
+            "复用检测：条数变化不判定复用",
+            (await provider.detectReusedByLastKey(["gemini:0:a"], ["gemini:0:a", "gemini:1:b"])) === null
+        );
+        provider.getResponseByKey = async () => "";
+        check(
+            "复用检测：末键内容为空不判定复用",
+            (await provider.detectReusedByLastKey(["gemini:0:a"], ["gemini:0:b"])) === null
+        );
+        provider.getResponseByKey = async () => "new answer";
+
+        provider.getLastResponse = async () => "tail";
+        const snapshot = await provider.buildKeySnapshot(["k0", "k1"]);
+        check(
+            "快照组装：键/条数/文本一致",
+            snapshot.keys.length === 2 && snapshot.count === 2 && snapshot.text === "tail"
+        );
+    }
+
+    // ------------------------------------------------------------
+    // extractOneShared：DOM 优先、fiber 兜底的三条路径
+    // ------------------------------------------------------------
+    {
+        function sharedProvider(domText, fiberCandidates) {
+            const provider = make(GeminiProvider);
+            provider.isPageAlive = () => true;
+            provider.page = {
+                locator: () => ({ count: async () => 3, nth: () => ({}) }),
+            };
+            provider.buildFromDom = async () => domText;
+            provider.extractFromReactFiber = async () => fiberCandidates || [];
+            return provider;
+        }
+
+        check(
+            "共享提取：DOM 里的 JSON 候选优先返回",
+            (await sharedProvider('```json\n{"action":"read","params":{}}\n```').extractOneShared(0, "x"))
+                .indexOf('"action"') !== -1
+        );
+        check(
+            "共享提取：DOM 纯文本原样返回",
+            (await sharedProvider("hello world").extractOneShared(1, "x")) === "hello world"
+        );
+        check(
+            "共享提取：DOM 为空时从 fiber 捞 JSON",
+            (await sharedProvider("", [
+                { value: '{"action":"done","params":{}}' },
+            ]).extractOneShared(1, "x")).indexOf('"action"') !== -1
+        );
+
+        const outOfRange = sharedProvider("hello");
+        outOfRange.page = { locator: () => ({ count: async () => 1 }) };
+        check("共享提取：越界索引返回空", (await outOfRange.extractOneShared(5, "x")) === "");
+
+        check(
+            "三平台 extractOne 都委托到共享实现",
+            [GeminiProvider, GlmProvider, DeepSeekProvider].every((Provider) => {
+                const source = Provider.prototype.extractOne.toString();
+                return source.indexOf("extractOneShared") !== -1;
+            })
+        );
+    }
+
+    // ------------------------------------------------------------
+    // Qwen 生成结束：两种按钮状态都走一次（且仅一次）稳定等待
+    // ------------------------------------------------------------
+    {
+        async function runFinish(state) {
+            const provider = make(QwenProvider);
+            provider.isPageAlive = () => true;
+            let stableCalls = 0;
+            provider.waitForStableResponse = async () => {
+                stableCalls += 1;
+                return "done";
+            };
+            provider.getGenerationState = async () => state;
+            provider.sleep = async () => {};
+            const value = await provider.waitForGenerationComplete(async () => "", {
+                startTimeout: 50,
+                finishTimeout: 50,
+                pollInterval: 1,
+            });
+            return { value, stableCalls };
+        }
+
+        // 明确结束：stop 消失、send 出现
+        const finished = await runFinish({ stopVisible: false, sendVisible: true });
+        check("按钮明确结束时返回稳定等待结果", finished.value === "done");
+        check("按钮明确结束时只调用一次稳定等待", finished.stableCalls === 1);
+
+        // 超时/仍在生成：stop 仍可见
+        const unfinished = await runFinish({ stopVisible: true, sendVisible: false });
+        check("仍在生成时也走稳定等待", unfinished.value === "done");
+        check("仍在生成时只调用一次稳定等待", unfinished.stableCalls === 1);
+    }
+
+    // ------------------------------------------------------------
+    // Gemini readComposer：read 提前完成后要清掉 10s 定时器
+    // ------------------------------------------------------------
+    {
+        const provider = make(GeminiProvider);
+        provider.isPageAlive = () => true;
+        provider.page = {
+            evaluate: async () => "hello",
+        };
+
+        const realSetTimeout = global.setTimeout;
+        const realClearTimeout = global.clearTimeout;
+        let created = 0;
+        let cleared = 0;
+        let createdId = null;
+        let clearedId = null;
+        global.setTimeout = (fn, ms) => {
+            created += 1;
+            createdId = { fn, ms };
+            return createdId;
+        };
+        global.clearTimeout = (id) => {
+            cleared += 1;
+            clearedId = id;
+        };
+
+        let value = null;
+        try {
+            value = await provider.readComposer();
+        } finally {
+            global.setTimeout = realSetTimeout;
+            global.clearTimeout = realClearTimeout;
+        }
+
+        check("readComposer 返回输入框文本", value === "hello", JSON.stringify(value));
+        check("创建了一个 10s 超时定时器", created === 1 && createdId.ms === 10000);
+        check("read 提前完成后清理定时器", cleared === 1 && clearedId === createdId);
+    }
+
+    // ------------------------------------------------------------
+    // DeepSeek 键定位：一次 evaluateAll，不再逐条 nth().evaluate() 往返
+    // ------------------------------------------------------------
+    {
+        const provider = make(DeepSeekProvider);
+        provider.isPageAlive = () => true;
+        let evaluateAllCalls = 0;
+        const elements = [
+            { closest: () => ({ getAttribute: () => "k-0" }) },
+            { closest: () => ({ getAttribute: () => "k-1" }) },
+            { closest: () => ({ getAttribute: () => "k-2" }) },
+        ];
+        provider.page = {
+            locator: () => ({
+                evaluateAll: async (fn, wanted) => {
+                    evaluateAllCalls += 1;
+                    return fn(elements, wanted);
+                },
+            }),
+        };
+
+        const found = await provider.getAssistantIndexByKey("k-2");
+        check("按稳定键定位到正确索引", found === 2, "index=" + found);
+        check("只做一次 CDP 往返", evaluateAllCalls === 1, "calls=" + evaluateAllCalls);
+
+        const missing = await provider.getAssistantIndexByKey("k-99");
+        check("键不存在返回 -1", missing === -1, "index=" + missing);
+
+        const empty = await provider.getAssistantIndexByKey("");
+        check("空键短路，不查 DOM", empty === -1 && evaluateAllCalls === 2);
+    }
+
+    {
+        // 无虚拟键的元素返回 null，不应匹配字符串键
+        const provider = make(DeepSeekProvider);
+        provider.isPageAlive = () => true;
+        provider.page = {
+            locator: () => ({
+                evaluateAll: async (fn, wanted) =>
+                    fn([{ closest: () => null }], wanted),
+            }),
+        };
+        const found = await provider.getAssistantIndexByKey("index:0");
+        check("无虚拟键元素不被 index: 键误匹配", found === -1, "index=" + found);
+    }
+
+    {
+        // 选择器失效时降级返回 -1，不抛异常
+        const provider = make(DeepSeekProvider);
+        provider.isPageAlive = () => true;
+        provider.page = {
+            locator: () => ({
+                evaluateAll: async () => {
+                    throw new Error("selector gone");
+                },
+            }),
+        };
+        const found = await provider.getAssistantIndexByKey("k-1");
+        check("键定位异常时安全降级为 -1", found === -1, "index=" + found);
+    }
+
+    // ------------------------------------------------------------
+    // 自愈重连：旧 CDP 连接必须先断开，且不误清 chromeProcess
+    // ------------------------------------------------------------
+    {
+        const provider = make(ChatGPTProvider);
+        let closed = 0;
+        const stale = {
+            async close() {
+                closed += 1;
+            },
+        };
+        provider.browser = stale;
+        let alive = false;
+        provider.isPageAlive = () => alive;
+        provider.connectCdp = async () => {
+            alive = true;
+            return { fresh: true };
+        };
+        provider.checkCdpServer = async () => true;
+        provider.ensurePage = async () => {};
+        provider.waitForInput = async () => {};
+        provider.refreshConversationId = () => null;
+        provider.currentConversationId = null;
+
+        const recovered = await provider.ensurePageAlive();
+        check("自愈成功后返回 true", recovered === true);
+        check("重连前关闭旧 CDP 连接", closed === 1, "closed=" + closed);
+        check("新连接已就位", provider.browser && provider.browser.fresh === true);
+    }
+
+    {
+        // 关闭旧连接失败不能阻断重连（连接可能已随页面崩溃断开）
+        const provider = make(ChatGPTProvider);
+        provider.browser = {
+            async close() {
+                throw new Error("already disconnected");
+            },
+        };
+        provider.isPageAlive = () => false;
+        provider.checkCdpServer = async () => true;
+        let alive = false;
+        provider.connectCdp = async () => {
+            alive = true;
+            return { fresh: true };
+        };
+        provider.isPageAlive = () => alive;
+        provider.ensurePage = async () => {};
+        provider.waitForInput = async () => {};
+        provider.refreshConversationId = () => null;
+        provider.currentConversationId = null;
+
+        const recovered = await provider.ensurePageAlive();
+        check("旧连接 close 失败仍继续重连", recovered === true);
+        check(
+            "close 失败后新连接仍就位",
+            provider.browser && provider.browser.fresh === true
+        );
+    }
+
+    {
+        // closeStaleBrowserConnection 不能像 close() 那样清掉 chromeProcess
+        const provider = make(ChatGPTProvider);
+        provider.browser = { async close() {} };
+        provider.chromeProcess = { pid: 42 };
+        await provider.closeStaleBrowserConnection();
+        check(
+            "关闭旧连接保留 chromeProcess 引用",
+            provider.chromeProcess && provider.chromeProcess.pid === 42
+        );
+        check("关闭后 browser 引用清空", provider.browser === null);
+    }
+
     console.log("\nTotal: " + pass + "/" + total);
     if (pass !== total) {
         process.exit(1);

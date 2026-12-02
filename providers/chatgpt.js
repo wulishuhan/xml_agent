@@ -71,7 +71,7 @@ function countAssistantMessages(selectors, doc) {
 整条读会把这段看不见的标签当成正文；而"正在思考"阶段正文容器是空的，
 正好让调用方知道"回复还没开始输出"。
 */
-function readAssistantMessages(selectors, doc) {
+function readAssistantMessages(selectors, doc, lastOnly) {
     const target = doc || document;
     let nodes = [];
 
@@ -81,6 +81,18 @@ function readAssistantMessages(selectors, doc) {
         if (nodes.length) {
             break;
         }
+    }
+
+    // 取最后一条时不要 map 全部节点：innerText 会触发 reflow，长会话里
+    // 每轮询读几十条消息再把文本传回 Node，开销全浪费在不会被用到的旧回复上。
+    if (lastOnly) {
+        if (!nodes.length) {
+            return [];
+        }
+        const last = nodes[nodes.length - 1];
+        const lastBody = last.querySelector('[class*="MarkdownRoot"], .markdown') || last;
+
+        return [(lastBody.innerText || "").trim()];
     }
 
     return nodes.map(function (node) {
@@ -205,7 +217,8 @@ class ChatGPTProvider extends BrowserChatProvider {
         try {
             const messages = await this.page.evaluate(
                 readAssistantMessages,
-                ASSISTANT_MESSAGE_SELECTORS
+                ASSISTANT_MESSAGE_SELECTORS,
+                true // 只用最后一条，避免在页面里对全部历史消息取 innerText
             );
 
             if (!messages || !messages.length) {

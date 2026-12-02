@@ -19,6 +19,45 @@ const { normalizeConversationId, normalizeImages } = require("../request-input")
 function registerSessionRoutes(app, deps = {}) {
     const sessionManager = deps.sessionManager;
 
+    /**
+    会话响应里反复出现的排队字段。统一由这里生成，避免四处各写一遍
+    （漏写 queued 会让前端把排队中的会话误显示成"已在运行"）。
+    */
+    function queueInfo(session) {
+        return {
+            queued: session.queuePosition != null,
+            queuePosition: session.queuePosition || null,
+        };
+    }
+
+    /** 工作区校验：缺失 / 路径不存在两种情况，响应体保持原样。 */
+    function rejectInvalidWorkspace(res, workspace) {
+        if (!workspace) {
+            res.status(400).json({ error: "Workspace is required" });
+            return true;
+        }
+        if (!fs.existsSync(workspace)) {
+            res.status(400).json({ error: "Workspace does not exist: " + workspace });
+            return true;
+        }
+        return false;
+    }
+
+    /** 容量超限的 429 响应，两处入口共用。 */
+    function rejectIfOverCapacity(res) {
+        const capacity = sessionManager.checkCapacity();
+        if (capacity.ok) {
+            return false;
+        }
+        console.warn("[WebUI] Session capacity exceeded:", capacity.code);
+        res.status(429).json({
+            error: capacity.message,
+            code: capacity.code,
+            stats: capacity.stats,
+        });
+        return true;
+    }
+
     function getSession(req, res) {
         const session = sessionManager.get(req.params.id);
         if (!session) {
@@ -33,23 +72,11 @@ function registerSessionRoutes(app, deps = {}) {
     // 创建占位会话（New Session），不立即启动 Agent
     app.post("/api/sessions/new", (req, res) => {
         const { workspace, provider = "chatgpt" } = req.body;
-        if (!workspace) {
-            return res.status(400).json({
-                error: "Workspace is required",
-            });
+        if (rejectInvalidWorkspace(res, workspace)) {
+            return;
         }
-        if (!fs.existsSync(workspace)) {
-            return res.status(400).json({
-                error: "Workspace does not exist: " + workspace,
-            });
-        }
-        const capacity = sessionManager.checkCapacity();
-        if (!capacity.ok) {
-            return res.status(429).json({
-                error: capacity.message,
-                code: capacity.code,
-                stats: capacity.stats,
-            });
+        if (rejectIfOverCapacity(res)) {
+            return;
         }
         try {
             // 创建不带 task 的占位会话
@@ -80,10 +107,8 @@ function registerSessionRoutes(app, deps = {}) {
                 error: "Workspace and task are required",
             });
         }
-        if (!fs.existsSync(workspace)) {
-            return res.status(400).json({
-                error: "Workspace does not exist: " + workspace,
-            });
+        if (rejectInvalidWorkspace(res, workspace)) {
+            return;
         }
         const providerName = provider || "chatgpt";
         const cid = normalizeConversationId(providerName, conversationId);
@@ -106,8 +131,7 @@ function registerSessionRoutes(app, deps = {}) {
                     sessionId: session.id,
                     conversationId: session.conversationId || null,
                     reused: true,
-                    queued: session.queuePosition != null,
-                    queuePosition: session.queuePosition || null,
+                    ...queueInfo(session),
                 });
             } catch (startError) {
                 console.error("[WebUI] Failed to start placeholder session:", startError);
@@ -133,8 +157,7 @@ function registerSessionRoutes(app, deps = {}) {
                     sessionId: existing.id,
                     conversationId: cid,
                     reused: true,
-                    queued: existing.queuePosition != null,
-                    queuePosition: existing.queuePosition || null,
+                    ...queueInfo(existing),
                 });
             }
             if (existing && typeof existing.resume === "function") {
@@ -154,8 +177,7 @@ function registerSessionRoutes(app, deps = {}) {
                         conversationId: existing.conversationId || cid,
                         reused: true,
                         resumed: true,
-                        queued: existing.queuePosition != null,
-                        queuePosition: existing.queuePosition || null,
+                        ...queueInfo(existing),
                     });
                 } catch (resumeError) {
                     console.error(
@@ -166,14 +188,8 @@ function registerSessionRoutes(app, deps = {}) {
                 }
             }
         }
-        const capacity = sessionManager.checkCapacity();
-        if (!capacity.ok) {
-            console.warn("[WebUI] Session capacity exceeded:", capacity.code);
-            return res.status(429).json({
-                error: capacity.message,
-                code: capacity.code,
-                stats: capacity.stats,
-            });
+        if (rejectIfOverCapacity(res)) {
+            return;
         }
         try {
             session = sessionManager.create({
@@ -189,8 +205,7 @@ function registerSessionRoutes(app, deps = {}) {
                 message: "Agent started successfully",
                 sessionId: session.id,
                 conversationId: session.conversationId || null,
-                queued: session.queuePosition != null,
-                queuePosition: session.queuePosition || null,
+                ...queueInfo(session),
             });
         } catch (error) {
             if (session) {
