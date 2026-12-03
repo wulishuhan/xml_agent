@@ -64,6 +64,42 @@ async function main() {
         assert.strictEqual(agent.cdpUrl, "http://127.0.0.1:9223");
     });
 
+    await check("启动参数含 --disable-dev-shm-usage（防重度页面渲染进程 OOM）", async () => {
+        const agent = new BrowserAgent({ autoStart: false });
+        const args = agent.buildLaunchArgs(9222, "C:/tmp/p");
+        assert.ok(
+            args.includes("--disable-dev-shm-usage"),
+            "launch args should disable /dev/shm to avoid renderer crash on heavy pages"
+        );
+    });
+
+    await check("浏览器退出诊断可读取且不抛错", async () => {
+        const agent = new BrowserAgent({ autoStart: false });
+        // 未启动浏览器时也要能安全读取
+        const text = agent.getBrowserDiagnostics();
+        assert.ok(typeof text === "string" && text.length > 0);
+        agent._browserExitInfo = { code: null, signal: "SIGKILL", error: null };
+        agent._browserLogTail = "renderer OOM";
+        const after = agent.getBrowserDiagnostics();
+        assert.ok(after.includes("SIGKILL"), "should surface exit signal");
+        assert.ok(after.includes("renderer OOM"), "should surface stderr tail");
+    });
+
+    await check("页面 crash/close 监听可安全挂载", async () => {
+        const agent = new BrowserAgent({ autoStart: false });
+        const listeners = {};
+        const fakePage = { on: (evt, fn) => { listeners[evt] = fn; } };
+        agent.attachPageDiagnostics(fakePage);
+        assert.strictEqual(typeof listeners.crash, "function");
+        assert.strictEqual(typeof listeners.close, "function");
+        // 触发不应抛错
+        listeners.crash();
+        listeners.close();
+        // 无 on 方法的对象也要安全跳过
+        agent.attachPageDiagnostics(null);
+        agent.attachPageDiagnostics({});
+    });
+
     await check("连接失败会重试，第二次成功", async () => {
         const urls = [];
 

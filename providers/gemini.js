@@ -6,26 +6,37 @@ const { balanceMarkdownFences } = require("./markdown-fence-utils");
 // id 目前是 16 位十六进制，但官方改过一次格式，所以放宽到 8 位以上字母数字。
 const GEMINI_CONVERSATION_PATTERN = new RegExp("/app/([0-9a-zA-Z_-]{8,})");
 
-// 每条助手回复都渲染成一个 <model-response> 自定义元素
-const RESPONSE_SELECTOR = "model-response";
+/**
+每条助手回复渲染成一个 <section data-test-id="model-response">。
+
+2026-12 改版：Gemini 前端弃用了 <model-response> 自定义元素，改为普通
+<section> 上的 data-test-id 属性（用户消息对应 data-test-id="user-query"）。
+生成期间该 section 会带 data-turn-status（如 thinking/pending），完成后为
+"settled"——见 readGeminiThinkingSignature。
+*/
+const RESPONSE_SELECTOR = "section[data-test-id='model-response']";
 
 /**
 页面内读取 Gemini 思考块的活动签名。必须自包含（会被序列化送进页面），
 不能引用任何模块级变量。
+
+新版以 data-turn-status 表达轮次状态：生成中为 thinking/pending 之类的值，
+结束为 "settled"。把它放进签名：状态翻转或思考文本增长都会重置空回复计时，
+既能避免把正常长思考误判成失败，也能在状态卡住时按宽限期明确报错。
+旧版 <model-thoughts> 结构仍保留探测，兼容未全量灰度的界面。
 */
 function readGeminiThinkingSignature(element) {
+    const status = element.getAttribute("data-turn-status") || "";
+
     const node =
         element.querySelector("model-thoughts") ||
+        element.querySelector("[data-test-id='model-thoughts']") ||
         element.querySelector(".thoughts") ||
         element.querySelector(".thinking");
 
-    if (!node) {
-        return "";
-    }
+    const text = node ? (node.textContent || "").replace(/\s+/g, "") : "";
 
-    const text = (node.textContent || "").replace(/\s+/g, "");
-
-    return text.length + ":" + text.slice(-40);
+    return status + "|" + text.length + ":" + text.slice(-40);
 }
 
 const PROFILE = {
@@ -43,7 +54,11 @@ class GeminiProvider extends BrowserChatProvider {
             ...options,
             profile: PROFILE,
             inputSelectors: [
-                // Quill 的编辑区才是真正的输入框（rich-textarea 只是外层壳）。
+                // 2026-12 改版后的输入框：普通 contenteditable + role=textbox，
+                // aria-label 随界面语言变化（问问 Gemini / Ask Gemini）。
+                "div[contenteditable='true'][role='textbox'][aria-label*='Gemini']",
+                // Quill 的编辑区曾是真正的输入框（rich-textarea 只是外层壳）；
+                // 改版后已移除，保留兼容旧灰度界面。
                 // 注意不能带 [contenteditable='true'] 约束：水合过程中该属性会短暂缺失。
                 "rich-textarea .ql-editor",
                 ".ql-editor[contenteditable='true']",
@@ -468,8 +483,9 @@ class GeminiProvider extends BrowserChatProvider {
     }
 
     /**
-    等到 Quill 编辑区就绪。水合完成前 `.ql-editor` 不存在，
-    此时贸然写骨架 textarea 会被 Angular 覆盖掉，表现就是"输入框一直是空的"。
+    等到输入编辑区就绪。改版后是 contenteditable[role=textbox]（Quill 已移除），
+    旧界面仍是 .ql-editor；水合完成前两者都不存在，此时贸然写骨架 textarea
+    会被 Angular 覆盖掉，表现就是"输入框一直是空的"。
     */
     async ensureComposer(timeout = 30000) {
         const deadline = Date.now() + timeout;
@@ -479,7 +495,10 @@ class GeminiProvider extends BrowserChatProvider {
                 return null;
             }
 
-            const editor = this.page.locator(".ql-editor").first();
+            // 新版编辑区与旧版 Quill 二选一，谁先就绪用谁
+            const editor = this.page
+                .locator("div[contenteditable='true'][role='textbox'], .ql-editor")
+                .first();
             const count = await editor.count().catch(() => 0);
 
             if (count > 0 && (await editor.isVisible().catch(() => false))) {
@@ -504,7 +523,10 @@ class GeminiProvider extends BrowserChatProvider {
 
         const read = () =>
             this.page.evaluate(() => {
-                const editor = document.querySelector(".ql-editor");
+                // 2026-12 改版后 Quill(.ql-editor) 已移除，优先读新编辑区
+                const editor =
+                    document.querySelector("div[contenteditable='true'][role='textbox']") ||
+                    document.querySelector(".ql-editor");
 
                 if (editor) {
                     return editor.innerText || "";

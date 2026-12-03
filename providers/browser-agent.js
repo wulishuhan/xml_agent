@@ -227,6 +227,10 @@ class BrowserAgent {
         this._cachedInputTimestamp = 0;
         this._inputCacheTTL = 5000;
         this._recoveringPromise = null;
+        // 浏览器 stderr 的环形缓冲。此前 stdio 全部 ignore，页面崩溃时
+        // 没有任何线索，只能反复猜。保留尾部若干字符，自愈/失败时打出来。
+        this._browserLogTail = "";
+        this._browserExitInfo = null;
     }
     getNumberOption(optionValue, envValue, defaultValue) {
         const value = optionValue ?? envValue;
@@ -377,6 +381,10 @@ class BrowserAgent {
             "--disable-client-side-phishing-detection",
             "--disable-crash-reporter",
             "--disable-breakpad",
+            // Gemini 这类重度 Angular 页面会撑爆 Chromium 默认的 /dev/shm（通常仅 64MB），
+            // 表现就是渲染进程崩溃、页面在等待回复期间突然 isClosed()。
+            // 让它改用磁盘共享内存，代价是略慢，换来页面不再随机消失。
+            "--disable-dev-shm-usage",
             // 显式带一个空白页，确保有可见窗口
             "about:blank",
         ];
@@ -430,7 +438,9 @@ class BrowserAgent {
         console.log("[" + this.name + "] " + label + " path: " + browserPath);
         const args = this.buildLaunchArgs(port, userDataDir);
         this.chromeProcess = spawn(browserPath, args, {
-            stdio: ["ignore", "ignore", "ignore"],
+            // 捕获 stderr：页面/渲染进程崩溃时 Chromium 会在这里留下原因。
+            // 此前全 ignore，Gemini 反复崩溃却查不到任何线索。
+            stdio: ["ignore", "ignore", "pipe"],
             detached: true,
             // 有界面模式必须让窗口可见；windowsHide 会隐藏控制台/窗口句柄，
             // 这里设为 headless 时才隐藏。
@@ -439,6 +449,31 @@ class BrowserAgent {
         if (!this.chromeProcess) {
             throw new Error("Failed to spawn " + label + " process");
         }
+        this._browserLogTail = "";
+        this._browserExitInfo = null;
+        this.chromeProcess.stderr &&
+            this.chromeProcess.stderr.on("data", (chunk) => {
+                const text = String(chunk);
+                this._browserLogTail = (this._browserLogTail + text).slice(-4000);
+            });
+        this.chromeProcess.on("error", (error) => {
+            this._browserExitInfo = { code: null, signal: null, error: error.message };
+        });
+        this.chromeProcess.on("exit", (code, signal) => {
+            this._browserExitInfo = { code, signal, error: null };
+            console.warn(
+                "[" +
+                    this.name +
+                    "] " +
+                    label +
+                    " process exited (code=" +
+                    code +
+                    ", signal=" +
+                    signal +
+                    ") tail: " +
+                    (this._browserLogTail || "(empty)")
+            );
+        });
         this.chromeProcess.unref();
         console.log(
             "[" + this.name + "] " + label + " process started with PID: " + this.chromeProcess.pid
@@ -454,10 +489,46 @@ class BrowserAgent {
         }
         throw new Error(label + " CDP server did not start within " + this.startTimeout + "ms");
     }
+    /**
+    给页面挂上崩溃/关闭监听，记录原因。Gemini 的 Angular 页面会在等待回复时
+    突然 isClosed()，此前完全没有线索。crash 通常意味着渲染进程 OOM（已通过
+    --disable-dev-shm-usage 缓解），close 则可能是站点或被外部进程关掉。
+    */
+    attachPageDiagnostics(page) {
+        if (!page || typeof page.on !== "function") {
+            return;
+        }
+        page.on("crash", () => {
+            console.warn(
+                "[" + this.name + "] PAGE CRASHED: " + this.getBrowserDiagnostics()
+            );
+        });
+        page.on("close", () => {
+            console.warn(
+                "[" + this.name + "] PAGE CLOSED: " + this.getBrowserDiagnostics()
+            );
+        });
+    }
+
+    /** 汇总浏览器 stderr 尾部与进程退出信息，供崩溃/自愈日志使用。 */
+    getBrowserDiagnostics() {
+        const exit = this._browserExitInfo
+            ? "exit(code=" +
+              this._browserExitInfo.code +
+              ", signal=" +
+              this._browserExitInfo.signal +
+              ", error=" +
+              (this._browserExitInfo.error || "none") +
+              ")"
+            : "exit(still running)";
+        return exit + "; stderr tail: " + (this._browserLogTail || "(empty)");
+    }
+
     async openNewPageForTarget() {
         const url = this.buildTargetUrl();
         console.log("[" + this.name + "] Creating new page for target: " + url);
         this.page = await this.context.newPage();
+        this.attachPageDiagnostics(this.page);
         if (url) {
             try {
                 await this.page.goto(url, {
@@ -623,7 +694,12 @@ class BrowserAgent {
         }
         const self = this;
         this._recoveringPromise = (async function () {
-            console.log("[" + self.name + "] Page is not alive, attempting to recover...");
+            console.log(
+                "[" +
+                    self.name +
+                    "] Page is not alive, attempting to recover... " +
+                    self.getBrowserDiagnostics()
+            );
             self.page = null;
             self.context = null;
             self._cachedInput = null;
