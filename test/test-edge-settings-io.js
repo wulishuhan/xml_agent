@@ -33,6 +33,23 @@ try {
         // 两浏览器使用独立默认端口
         assert.strictEqual(settings.cdpUrls.edge, "http://127.0.0.1:9223");
         assert.strictEqual(settings.cdpUrls.chrome, "http://127.0.0.1:9222");
+        // 代理默认关闭
+        assert.strictEqual(settings.proxy.enabled, false);
+        assert.strictEqual(settings.proxy.protocol, "http");
+        assert.strictEqual(settingsModule.buildProxyUrl(settings), "");
+    });
+    // 1c. 代理配置写入/读回并拼装 URL
+    check("writeSettings persists proxy config", () => {
+        const saved = settingsModule.writeSettings(fakeApp, {
+            proxy: { enabled: true, protocol: "socks5", host: "127.0.0.1", port: 1080 },
+        });
+        assert.strictEqual(saved.proxy.enabled, true);
+        assert.strictEqual(saved.proxy.protocol, "socks5");
+        assert.strictEqual(saved.proxy.host, "127.0.0.1");
+        assert.strictEqual(saved.proxy.port, 1080);
+        const reread = settingsModule.readSettings(fakeApp);
+        assert.strictEqual(reread.proxy.protocol, "socks5");
+        assert.strictEqual(settingsModule.buildProxyUrl(reread), "socks5://127.0.0.1:1080");
     });
     // 1b. 显式选择 chrome 时仍可用
     check("writeSettings honors browserType=chrome", () => {

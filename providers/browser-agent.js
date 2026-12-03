@@ -417,6 +417,8 @@ class BrowserAgent {
         const proxy = process.env.BROWSER_PROXY || process.env.XML_AGENT_BROWSER_PROXY || "";
         if (proxy.trim()) {
             args.push("--proxy-server=" + proxy.trim());
+            // 本地 CDP 与回环地址不走代理，避免代理异常时页面连不上本地服务。
+            args.push("--proxy-bypass-list=127.0.0.1;localhost;<local>");
         }
         return args;
     }

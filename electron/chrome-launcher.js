@@ -147,6 +147,19 @@ function buildLaunchArgs(options) {
         args.push("--headless=new");
         args.push("--disable-gpu");
     }
+    // 与 provider 启动路径(browser-agent.js)一致：UI 里"启动/切换浏览器"
+    // 拉起的浏览器也必须走代理，否则 Gemini 等按出口 IP 判地区的站点打不开。
+    // 由各端 applyToRuntime/applySettingsToEnv 写入 BROWSER_PROXY。
+    const proxy =
+        options.proxy ||
+        process.env.BROWSER_PROXY ||
+        process.env.XML_AGENT_BROWSER_PROXY ||
+        "";
+    if (typeof proxy === "string" && proxy.trim()) {
+        args.push("--proxy-server=" + proxy.trim());
+        // 本地 CDP / 回环地址不走代理，避免代理异常时连不上 127.0.0.1:9223。
+        args.push("--proxy-bypass-list=127.0.0.1;localhost;<local>");
+    }
     return args;
 }
 /**

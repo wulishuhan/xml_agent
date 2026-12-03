@@ -216,6 +216,60 @@ check(
         schema.getProfileDirName("chrome") === "chrome-agent-profile"
 );
 
+console.log("\n=== 5b. 代理服务配置归一化与 URL 拼装 ===");
+check(
+    "默认代理：关闭 / http / 空地址 / 7890",
+    emptySettings.proxy.enabled === false &&
+        emptySettings.proxy.protocol === "http" &&
+        emptySettings.proxy.host === "" &&
+        emptySettings.proxy.port === 7890,
+    JSON.stringify(emptySettings.proxy)
+);
+check("未启用代理时 buildProxyUrl 返回空串", schema.buildProxyUrl(emptySettings) === "");
+const socksProxy = schema.normalizeBrowserSettings({
+    proxy: { enabled: true, protocol: "socks5", host: "127.0.0.1", port: 1080 },
+});
+check("socks5 代理拼装正确", schema.buildProxyUrl(socksProxy) === "socks5://127.0.0.1:1080");
+const httpProxy = schema.normalizeBrowserSettings({
+    proxy: { enabled: true, protocol: "http", host: "proxy.example.com", port: 8080 },
+});
+check("http 代理拼装正确", schema.buildProxyUrl(httpProxy) === "http://proxy.example.com:8080");
+const badProxy = schema.normalizeBrowserSettings({
+    proxy: { enabled: true, protocol: "ftp", host: "x", port: 99999 },
+});
+check(
+    "非法协议回落 http、越界端口回落默认",
+    badProxy.proxy.protocol === "http" && badProxy.proxy.port === 7890,
+    JSON.stringify(badProxy.proxy)
+);
+check(
+    "启用但地址为空仍返回空串（避免非法 --proxy-server）",
+    schema.buildProxyUrl(
+        schema.normalizeBrowserSettings({ proxy: { enabled: true, host: "", port: 7890 } })
+    ) === ""
+);
+check("协议白名单含 http/https/socks5", schema.PROXY_PROTOCOLS.join(",") === "http,https,socks5");
+
+// 保存浏览器设置后必须写入 BROWSER_PROXY 环境变量（provider 与 UI 启动都读它）
+const browserSettingsForProxy = require("../webui/browser-settings");
+const prevProxyEnv = process.env.BROWSER_PROXY;
+browserSettingsForProxy.applyToRuntime({
+    browserType: "edge",
+    proxy: { enabled: true, protocol: "http", host: "127.0.0.1", port: 7897 },
+});
+check(
+    "applyToRuntime 写入 BROWSER_PROXY",
+    process.env.BROWSER_PROXY === "http://127.0.0.1:7897",
+    process.env.BROWSER_PROXY
+);
+browserSettingsForProxy.applyToRuntime({ browserType: "edge", proxy: { enabled: false } });
+check(
+    "applyToRuntime 关闭代理时删除 BROWSER_PROXY",
+    typeof process.env.BROWSER_PROXY === "undefined"
+);
+if (prevProxyEnv === undefined) delete process.env.BROWSER_PROXY;
+else process.env.BROWSER_PROXY = prevProxyEnv;
+
 console.log("\n=== 6. 不再漂移：四处默认值必须同源 ===");
 // 6.1 agent-config 是 schema 的纯投影
 const projected = schema.buildConfig(process.env);

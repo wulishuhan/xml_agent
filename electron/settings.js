@@ -90,6 +90,11 @@ function resolveCdpUrl(settings, browserType) {
     return schema.resolveCdpUrl(settings, browserType);
 }
 
+/** 代理 URL 拼装（与 Web 版同源），供 main.js 同步到环境变量。 */
+function buildProxyUrl(settings) {
+    return schema.buildProxyUrl(settings);
+}
+
 module.exports = {
     DEFAULT_SETTINGS,
     DEFAULT_CDP_URLS,
@@ -102,4 +107,5 @@ module.exports = {
     buildCdpUrls,
     normalizeSettings,
     resolveCdpUrl,
+    buildProxyUrl,
 };

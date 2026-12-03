@@ -855,7 +855,51 @@ function browserSettingsDefaults() {
         cdpUrl: DEFAULT_CDP_URLS[DEFAULT_BROWSER_TYPE],
         autoStartChrome: true,
         headless: false,
+        // 代理服务：默认关闭，端口沿用本机常见值，协议 http。
+        // 只有 enabled=true 且 host 非空时才生效（见 buildProxyUrl）。
+        proxy: {
+            enabled: false,
+            protocol: "http",
+            host: "",
+            port: 7890,
+        },
     };
+}
+
+/** 代理协议白名单。Chromium 的 --proxy-server 接受这三种。 */
+const PROXY_PROTOCOLS = ["http", "https", "socks5"];
+
+/** 归一化代理配置：协议非法回落 http，端口越界回落默认。 */
+function normalizeProxy(raw) {
+    const source = raw && typeof raw === "object" ? raw : {};
+    let protocol = typeof source.protocol === "string" ? source.protocol.trim().toLowerCase() : "";
+    if (PROXY_PROTOCOLS.indexOf(protocol) === -1) {
+        protocol = "http";
+    }
+    const portRaw = Number(source.port);
+    const port =
+        Number.isInteger(portRaw) && portRaw >= 1 && portRaw <= 65535
+            ? portRaw
+            : browserSettingsDefaults().proxy.port;
+    return {
+        enabled: normalizeBoolean(source.enabled, false),
+        protocol,
+        host: typeof source.host === "string" ? source.host.trim() : "",
+        port,
+    };
+}
+
+/**
+拼装 Chromium 的 --proxy-server 值（如 http://127.0.0.1:7897）。
+未启用或地址为空时返回空串，调用方据此删除 BROWSER_PROXY 环境变量。
+集中在一处，避免 Web/Electron/配置层各拼一份导致漂移。
+*/
+function buildProxyUrl(settings) {
+    const proxy = normalizeProxy(settings && settings.proxy ? settings.proxy : settings);
+    if (!proxy.enabled || !proxy.host) {
+        return "";
+    }
+    return proxy.protocol + "://" + proxy.host + ":" + proxy.port;
 }
 
 /**
@@ -873,6 +917,7 @@ function normalizeBrowserSettings(raw) {
         cdpUrl: cdpUrls[browserType],
         autoStartChrome: normalizeBoolean(source.autoStartChrome, true),
         headless: normalizeBoolean(source.headless, false),
+        proxy: normalizeProxy(source.proxy),
     };
 }
 
@@ -907,6 +952,7 @@ module.exports = {
     DEFAULT_BROWSER_TYPE,
     DEFAULT_CDP_URLS,
     DEFAULT_TARGET_URLS,
+    PROXY_PROTOCOLS,
     UI_BLOCKS,
     FIELDS,
     getPath,
@@ -926,6 +972,8 @@ module.exports = {
     normalizeBoolean,
     buildCdpUrls,
     browserSettingsDefaults,
+    normalizeProxy,
+    buildProxyUrl,
     normalizeBrowserSettings,
     resolveCdpUrl,
     getProfileDirName,

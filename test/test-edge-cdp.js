@@ -119,6 +119,34 @@ check("BrowserAgent edge launch args contain edge flags", () => {
     assert.ok(args.includes("--remote-debugging-port=9222"));
     assert.ok(args.some((a) => a.includes("msEdgeSidebarV2")));
 });
+check("chrome-launcher honors BROWSER_PROXY env with bypass list", () => {
+    const prev = process.env.BROWSER_PROXY;
+    process.env.BROWSER_PROXY = "socks5://127.0.0.1:1080";
+    try {
+        const args = launcher.buildLaunchArgs({ port: 9223, userDataDir: "C:/tmp/e", browserType: "edge" });
+        assert.ok(args.includes("--proxy-server=socks5://127.0.0.1:1080"));
+        assert.ok(args.some((a) => a.indexOf("--proxy-bypass-list=") === 0));
+    } finally {
+        if (prev === undefined) delete process.env.BROWSER_PROXY;
+        else process.env.BROWSER_PROXY = prev;
+    }
+});
+check("chrome-launcher option.proxy overrides env", () => {
+    const prev = process.env.BROWSER_PROXY;
+    process.env.BROWSER_PROXY = "http://127.0.0.1:9999";
+    try {
+        const args = launcher.buildLaunchArgs({
+            port: 9223,
+            userDataDir: "C:/tmp/e",
+            proxy: "http://127.0.0.1:7777",
+        });
+        assert.ok(args.includes("--proxy-server=http://127.0.0.1:7777"));
+        assert.ok(!args.includes("--proxy-server=http://127.0.0.1:9999"));
+    } finally {
+        if (prev === undefined) delete process.env.BROWSER_PROXY;
+        else process.env.BROWSER_PROXY = prev;
+    }
+});
 check("BrowserAgent launch args honor BROWSER_PROXY env", () => {
     const prev = process.env.BROWSER_PROXY;
     const agent = new browserAgentModule.BrowserAgent({ browserType: "edge", autoStart: false });

@@ -16,6 +16,7 @@ const {
     writeSettings,
     getSettingsPath,
     resolveCdpUrl,
+    buildProxyUrl,
     DEFAULT_CDP_URLS,
 } = require("./settings");
 const logger = require("../logger");
@@ -399,6 +400,15 @@ function applySettingsToEnv(settings) {
     process.env.BROWSER_HEADLESS = settings.headless === true ? "true" : "false";
     // 焦点跳转开关：true = 激活 CDP 页面标签（bringToFront），false = 不抢焦点
     process.env.BROWSER_FOCUS_CDP_PAGE = settings.focusCdpPage === false ? "false" : "true";
+    // 代理：与 Web 版同源拼装，未启用/空地址时删除，避免残留旧代理。
+    const proxyUrl = buildProxyUrl(settings);
+    if (proxyUrl) {
+        process.env.BROWSER_PROXY = proxyUrl;
+        process.env.XML_AGENT_BROWSER_PROXY = proxyUrl;
+    } else {
+        delete process.env.BROWSER_PROXY;
+        delete process.env.XML_AGENT_BROWSER_PROXY;
+    }
 }
 /**
 读取指定浏览器的 CDP 状态。

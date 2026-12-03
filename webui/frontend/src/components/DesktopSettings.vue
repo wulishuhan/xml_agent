@@ -157,6 +157,43 @@
                             </label>
                             <div class="settings-hint">{{ t("focusCdpHint") }}</div>
                         </div>
+                        <!-- 代理服务：协议 + 地址 + 端口，供浏览器访问境外平台使用 -->
+                        <div class="settings-field settings-field-inline">
+                            <label>
+                                <input v-model="proxyEnabled" type="checkbox" />
+                                {{ t("proxyEnabled") }}
+                            </label>
+                            <div class="settings-hint">{{ t("proxyHint") }}</div>
+                        </div>
+                        <div v-if="proxyEnabled" class="settings-field proxy-fields">
+                            <div class="proxy-row">
+                                <div class="proxy-item">
+                                    <label>{{ t("proxyProtocol") }}</label>
+                                    <select v-model="proxyProtocol">
+                                        <option
+                                            v-for="p in proxyProtocols"
+                                            :key="p"
+                                            :value="p"
+                                        >
+                                            {{ p.toUpperCase() }}
+                                        </option>
+                                    </select>
+                                </div>
+                                <div class="proxy-item proxy-host">
+                                    <label>{{ t("proxyHost") }}</label>
+                                    <input
+                                        v-model="proxyHost"
+                                        type="text"
+                                        :placeholder="t('proxyHostPlaceholder')"
+                                    />
+                                </div>
+                                <div class="proxy-item proxy-port">
+                                    <label>{{ t("proxyPort") }}</label>
+                                    <input v-model.number="proxyPort" type="number" min="1" max="65535" />
+                                </div>
+                            </div>
+                            <div class="settings-hint">{{ t("proxyPreview") }} <code>{{ proxyUrlPreview }}</code></div>
+                        </div>
                         <div class="settings-status">
                             <div>
                                 <strong>{{ t("selectedBrowser") }}</strong> {{ browserLabel }}
@@ -397,6 +434,13 @@
                 "不勾选可看到浏览器窗口。无界面模式适合无人值守运行，但登录第三方平台会更麻烦。",
             focusCdp: "将启动的 CDP 标签页切换到前台",
             focusCdpHint: "开启后 Agent 会把焦点切到它使用的标签页；取消则保持当前窗口焦点。",
+            proxyEnabled: "启用代理服务",
+            proxyHint: "部分平台（如 Gemini）按出口 IP 判定地区可用性，需要代理才能访问。留空地址即不启用。",
+            proxyProtocol: "协议",
+            proxyHost: "地址",
+            proxyHostPlaceholder: "127.0.0.1 或域名",
+            proxyPort: "端口",
+            proxyPreview: "将使用代理：",
             selectedBrowser: "当前浏览器：",
             cdpRunning: "CDP 运行中：",
             connectedBrowser: "已连接浏览器：",
@@ -483,6 +527,14 @@
             focusCdp: "Bring the launched CDP tab to the foreground",
             focusCdpHint:
                 "When enabled, the agent will switch focus to the provider tab it uses. Uncheck to keep the current window focus.",
+            proxyEnabled: "Enable proxy server",
+            proxyHint:
+                "Some platforms (e.g. Gemini) gate access by exit IP and need a proxy. Leave host empty to disable.",
+            proxyProtocol: "Protocol",
+            proxyHost: "Host",
+            proxyHostPlaceholder: "127.0.0.1 or a domain",
+            proxyPort: "Port",
+            proxyPreview: "Will use proxy:",
             selectedBrowser: "Selected browser:",
             cdpRunning: "CDP running:",
             connectedBrowser: "Connected browser:",
@@ -599,6 +651,12 @@
     const autoStartChrome = ref(true);
     const headless = ref(false);
     const focusCdpPage = ref(true);
+    // 代理服务配置
+    const proxyProtocols = ["http", "https", "socks5"];
+    const proxyEnabled = ref(false);
+    const proxyProtocol = ref("http");
+    const proxyHost = ref("");
+    const proxyPort = ref(7890);
     const detectedBrowser = ref("");
     const chromeAvailable = ref(false);
     const edgeAvailable = ref(false);
@@ -621,6 +679,13 @@
     const sessionWarnThreshold = ref(0.8);
     const browserLabel = computed(() => (browserType.value === "edge" ? "Edge" : "Chrome"));
     const cdpPlaceholder = computed(() => DEFAULT_CDP_URLS[browserType.value]);
+    const proxyUrlPreview = computed(() => {
+        const host = String(proxyHost.value || "").trim();
+        if (!host) return "—";
+        const port = Number(proxyPort.value);
+        const validPort = Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 7890;
+        return proxyProtocol.value + "://" + host + ":" + validPort;
+    });
     const currentCdpUrl = computed({
         get() {
             return cdpUrls.value[browserType.value] || DEFAULT_CDP_URLS[browserType.value];
@@ -739,6 +804,13 @@
             if (typeof settings.focusCdpPage !== "undefined") {
                 focusCdpPage.value = settings.focusCdpPage !== false;
             }
+            const incomingProxy = settings.proxy || {};
+            proxyEnabled.value = incomingProxy.enabled === true;
+            proxyProtocol.value = ["http", "https", "socks5"].indexOf(incomingProxy.protocol) >= 0
+                ? incomingProxy.protocol
+                : "http";
+            proxyHost.value = typeof incomingProxy.host === "string" ? incomingProxy.host : "";
+            proxyPort.value = Number.isInteger(incomingProxy.port) ? incomingProxy.port : 7890;
             if (isElectron && desktop.settings && desktop.settings.path) {
                 try {
                     settingsPath.value = (await desktop.settings.path()) || "";
@@ -785,6 +857,12 @@
             autoStartChrome: autoStartChrome.value === true,
             headless: headless.value === true,
             focusCdpPage: focusCdpPage.value === true,
+            proxy: {
+                enabled: proxyEnabled.value === true,
+                protocol: proxyProtocol.value,
+                host: String(proxyHost.value || "").trim(),
+                port: Number(proxyPort.value),
+            },
         };
     }
     function buildAgentConfigPayload() {
@@ -1095,6 +1173,36 @@
     }
     .settings-field input[type="text"]:focus,
     .settings-field input[type="number"]:focus {
+        border-color: var(--c-accent-2);
+    }
+    .proxy-row {
+        display: flex;
+        gap: 10px;
+        align-items: flex-end;
+    }
+    .proxy-item {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+    }
+    .proxy-item.proxy-host {
+        flex: 1;
+    }
+    .proxy-item.proxy-port {
+        width: 110px;
+    }
+    .settings-field select {
+        padding: 9px 11px;
+        border: 1px solid var(--c-border-input);
+        border-radius: 8px;
+        background: var(--c-input-bg);
+        color: var(--c-text);
+        font-family: "Cascadia Code", Consolas, monospace;
+        font-size: 12px;
+        outline: none;
+        min-width: 110px;
+    }
+    .settings-field select:focus {
         border-color: var(--c-accent-2);
     }
     .settings-segmented {

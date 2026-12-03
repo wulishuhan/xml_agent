@@ -308,6 +308,16 @@ function applyToRuntime(settings) {
     process.env.XML_AGENT_CDP_URL = cdpUrl;
     process.env.BROWSER_AUTO_START = s.autoStartChrome === false ? "false" : "true";
     process.env.BROWSER_HEADLESS = s.headless === true ? "true" : "false";
+    // 代理：统一由 schema.buildProxyUrl 拼装（协议://地址:端口）。
+    // 未启用/地址为空时删除环境变量，避免残留旧代理导致所有站点直连失败。
+    const proxyUrl = schema.buildProxyUrl(s);
+    if (proxyUrl) {
+        process.env.BROWSER_PROXY = proxyUrl;
+        process.env.XML_AGENT_BROWSER_PROXY = proxyUrl;
+    } else {
+        delete process.env.BROWSER_PROXY;
+        delete process.env.XML_AGENT_BROWSER_PROXY;
+    }
     if (s.chromePath) {
         if (browserType === "edge") {
             process.env.BROWSER_EDGE_PATH = s.chromePath;
