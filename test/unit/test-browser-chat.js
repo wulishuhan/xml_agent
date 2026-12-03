@@ -1342,6 +1342,99 @@ async function main() {
         check("关闭后 browser 引用清空", provider.browser === null);
     }
 
+    // ------------------------------------------------------------------
+    // Provider 关闭收敛：看门狗/stop 关闭 provider 后，在途等待循环必须
+    // 在一个 poll 周期内抛 PROVIDER_CLOSED，不再自愈重连、不再重发。
+    // 真机曾因缺少此机制，在 150s 超时后又自愈重发跑了 8 分钟。
+    // ------------------------------------------------------------------
+    {
+        const provider = make(GeminiProvider);
+        provider.page = { isClosed: () => false };
+        provider.assertUsable("test"); // 未关闭时不抛
+        await provider.close();
+        let err = null;
+        try {
+            provider.assertUsable("test-after-close");
+        } catch (error) {
+            err = error;
+        }
+        check(
+            "close 后 assertUsable 抛 PROVIDER_CLOSED",
+            !!err && err.code === "PROVIDER_CLOSED"
+        );
+        check("close 后 isPageAlive 为 false", provider.isPageAlive() === false);
+        check("close 同步置位（await 前即可见）", provider.isClosed() === true);
+    }
+
+    {
+        const provider = make(GeminiProvider);
+        provider.page = { isClosed: () => false };
+        provider.browser = { contexts: () => [], async close() {} };
+        await provider.close();
+        // 关闭后即使 CDP 还活着，也绝不自愈重连
+        const recovered = await provider.ensurePageAlive();
+        check("close 后 ensurePageAlive 直接返回 false", recovered === false);
+        check("close 后 browser 未被重新连接", provider.browser === null);
+    }
+
+    {
+        // send() 的 catch：即使拿到一个陈旧的 PAGE_RECOVERED，
+        // 只要 provider 已关闭就不能再重发。
+        const provider = make(GeminiProvider);
+        provider.page = { isClosed: () => false };
+        let insertCount = 0;
+        provider.captureResponseSnapshot = async () => ({ keys: [], count: 0, text: "" });
+        provider.insertMessage = async () => {
+            insertCount += 1;
+        };
+        provider.deliverMessage = async () => {};
+        provider.afterDelivered = async () => {};
+        provider.refreshConversationId = () => null;
+        provider.collectResponse = async () => {
+            await provider.close();
+            const error = new Error("stale recovered");
+            error.code = "PAGE_RECOVERED";
+            throw error;
+        };
+        let ensureReadyCalls = 0;
+        provider.ensureReady = async () => {
+            ensureReadyCalls += 1;
+            if (provider.isClosed()) {
+                throw new Error("ensureReady called after close");
+            }
+        };
+        let threw = false;
+        try {
+            await provider.send("test");
+        } catch (error) {
+            threw = true;
+        }
+        check("close 发生在等待期时 send 直接抛出", threw === true);
+        check("close 后不再重发消息", insertCount === 1, "inserts=" + insertCount);
+        check("close 后不再调用 ensureReady 重连", ensureReadyCalls === 1, "calls=" + ensureReadyCalls);
+    }
+
+    {
+        // collectResponseByKey 对所有 provider 都无条件重抛 PROVIDER_CLOSED，
+        // 不受 rethrowPageUnavailable 开关影响。
+        const provider = make(GeminiProvider);
+        provider.waitForNewResponseKey = async () => {
+            const error = new Error("closed");
+            error.code = "PROVIDER_CLOSED";
+            throw error;
+        };
+        let err = null;
+        try {
+            await provider.collectResponseByKey({ keys: [] });
+        } catch (error) {
+            err = error;
+        }
+        check(
+            "collectResponseByKey 不吞掉 PROVIDER_CLOSED",
+            !!err && err.code === "PROVIDER_CLOSED"
+        );
+    }
+
     console.log("\nTotal: " + pass + "/" + total);
     if (pass !== total) {
         process.exit(1);

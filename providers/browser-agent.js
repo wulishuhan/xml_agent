@@ -19,6 +19,16 @@ function detectBrowserTypeFromPath(filePath) {
     }
     return "chrome";
 }
+/**
+Provider 被外部关闭（Agent 看门狗超时 / 用户停止）后的错误码。
+
+此前 close() 只把 page/browser 置空，在途的等待循环把它解释成"页面意外关闭"，
+于是走自愈重连甚至重发整条消息 —— 这正是真机里超时后又跑 8 分钟的原因。
+现在 close() 同步置 closed 标志，所有长循环通过 assertUsable() 立即抛出本错误码，
+上层（step.js）看到 status 已不是 running 就收敛，不再自愈、不再重发。
+*/
+const PROVIDER_CLOSED_CODE = "PROVIDER_CLOSED";
+
 function getBrowserCandidates(browserType) {
     const type = normalizeBrowserType(browserType);
     if (type === "edge") {
@@ -231,6 +241,9 @@ class BrowserAgent {
         // 没有任何线索，只能反复猜。保留尾部若干字符，自愈/失败时打出来。
         this._browserLogTail = "";
         this._browserExitInfo = null;
+        // 生命周期：close() 同步置位，所有等待循环在每轮 polling 开头检查，
+        // 让 Agent 的 stop/timeout 能在一个 poll 周期内收敛，而不是继续自愈重发。
+        this._closed = false;
     }
     getNumberOption(optionValue, envValue, defaultValue) {
         const value = optionValue ?? envValue;
@@ -686,6 +699,10 @@ class BrowserAgent {
     }
 
     async ensurePageAlive() {
+        // 已被 Agent 关闭/停止：绝不再自愈重连，否则超时后浏览器会被救回来继续发消息。
+        if (this._closed) {
+            return false;
+        }
         if (this.isPageAlive()) {
             return true;
         }
@@ -723,7 +740,11 @@ class BrowserAgent {
                 // 未关闭的 CDP WebSocket 与事件监听器。
                 await self.closeStaleBrowserConnection();
                 self.browser = await self.connectCdp();
+                // 重连过程中若 Agent 已关闭，立刻收摊，不再 ensurePage/waitForInput，
+                // 否则会沿着 120s 的 waitForInput 把超时尾巴拖长。
+                self.assertUsable("recover-after-connect");
                 await self.ensurePage();
+                self.assertUsable("recover-after-page");
                 await self.waitForInput();
                 const cid = self.refreshConversationId();
                 if (cid && !self.conversationId) {
@@ -813,8 +834,27 @@ class BrowserAgent {
             throw new Error("[" + this.name + "] Failed to start browser agent: " + error.message);
         }
     }
+    /**
+    是否被外部关闭。等待循环用它做快速收敛判据：
+    一旦 close() 被调用，即使浏览器进程还活着、CDP 还可连，也不再自愈。
+    */
+    isClosed() {
+        return this._closed === true;
+    }
+
+    /** 在长循环每轮开头调用：关闭后立刻抛带 code 的错误，避免空转/自愈/重发。 */
+    assertUsable(where) {
+        if (this._closed) {
+            const error = new Error(
+                "[" + this.name + "] provider was closed (" + (where || "loop") + ")"
+            );
+            error.code = PROVIDER_CLOSED_CODE;
+            throw error;
+        }
+    }
+
     isPageAlive() {
-        return !!this.page && !this.page.isClosed();
+        return !this._closed && !!this.page && !this.page.isClosed();
     }
     async getInput(useCache = true) {
         if (!this.isPageAlive()) {
@@ -900,6 +940,7 @@ class BrowserAgent {
         // 轮询期间抛错是正常的（页面正在切换），但一直找不到时必须能说清最后一次是什么错
         let lastError = null;
         while (Date.now() - start < effectiveTimeout) {
+            this.assertUsable("waitForInput");
             if (!this.isPageAlive()) {
                 throw new Error("[" + this.name + "] page was closed while waiting for input");
             }
@@ -1184,6 +1225,7 @@ class BrowserAgent {
         // 返回 false 时调用方只会得到"没清空"这个结论，最后一次错误必须留下痕迹
         let lastError = null;
         while (Date.now() - start < timeout) {
+            this.assertUsable("waitForInputClear");
             if (!this.isPageAlive()) {
                 throw new Error(
                     "[" + this.name + "] page was closed while waiting for input clear"
@@ -1230,6 +1272,7 @@ class BrowserAgent {
         let lastResponse = "";
         let lastChangeTime = null;
         while (true) {
+            this.assertUsable("waitForStableResponse");
             if (!this.isPageAlive()) {
                 // BrowserChat 子类有统一的"自愈 + 重发"钩子；裸 BrowserAgent 只做暴露错误。
                 if (typeof this.handlePageClosedWhileWaiting === "function") {
@@ -1291,6 +1334,9 @@ class BrowserAgent {
         });
     }
     async close() {
+        // 必须同步置位：close() 内部 await browser.close() 期间，在途的等待循环
+        // 就要已经能感知"被关闭"，否则会抢先走自愈重连。
+        this._closed = true;
         if (this.browser) {
             try {
                 // 这里连接的是外部 CDP 浏览器。close() 会清理 Playwright 创建的上下文并断开连接，
@@ -1322,6 +1368,7 @@ class BrowserAgent {
 }
 module.exports = {
     BrowserAgent,
+    PROVIDER_CLOSED_CODE,
     normalizeCdpUrl,
     normalizeBrowserType,
     detectBrowserTypeFromPath,

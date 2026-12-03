@@ -246,6 +246,16 @@ class AgentSession extends EventEmitter {
                 return "Images missing (" + event.count + "): " + event.paths.join(", ");
             case "agent.stopped":
                 return "⏹ Agent stopped by user";
+            case "agent.timeout":
+                return (
+                    "⏱ Agent timed out at step " +
+                    event.step +
+                    " (limit " +
+                    event.runTimeoutMs +
+                    "ms" +
+                    (event.hard ? ", hard watchdog" : "") +
+                    ")"
+                );
             case "agent.completed":
                 return "Agent completed with status: " + event.status;
             case "agent.error":
@@ -351,7 +361,12 @@ class AgentSession extends EventEmitter {
         try {
             const result = await this.agent.run();
             if (this.status !== "stopped") {
-                this.status = result.status === "error" ? "error" : "completed";
+                // 不要把 timeout / max_steps / stopped 一律抹成 completed：
+                // 超时在运行记录里必须是可识别的失败，否则监控和用户都会被误导。
+                this.status =
+                    result.status === "error" || result.status === "timeout"
+                        ? result.status
+                        : "completed";
             }
             // 从 result 中同步 conversationId
             if (result.conversationId && result.conversationId !== this.conversationId) {
@@ -361,7 +376,8 @@ class AgentSession extends EventEmitter {
                     conversationId: this.conversationId,
                 });
             }
-            this.exitCode = this.status === "error" ? 1 : 0;
+            // 超时与 error 都是非零退出码；max_steps / stopped 仍按 0（正常收摊）。
+            this.exitCode = this.status === "error" || this.status === "timeout" ? 1 : 0;
             this.finishedAt = Date.now();
             // 收尾强制采样：界面上看到的必须是最终占用，不是最后一次间隔采样的旧值
             this.checkContextBudget(0, true);
@@ -413,8 +429,10 @@ class AgentSession extends EventEmitter {
         this.status = "stopped";
         this.finishedAt = Date.now();
         this.addOutput("system", "⏹ Agent stopped by user");
-        // run() 的 finally 也会释放一次；这里先释放保证 UI 立刻能启动下一个会话。
-        runGate.release(this.id);
+        // 不要在 stop() 里提前释放并发闸：此时 run() 的 in-flight send() 可能还在
+        // 最后一个 poll 周期里收敛（provider 已标记 closed，最多一个轮询间隔）。
+        // 提前放行会让下一个会话启动并操作同一个 CDP 页面，造成跨会话串扰。
+        // run() 的 finally 会在真正结束后释放（幂等）。
         return true;
     }
     isRunning() {

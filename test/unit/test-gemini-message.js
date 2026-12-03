@@ -10,7 +10,11 @@ Gemini 的助手回复容器里混了三类"不是回答内容"的东西：
 */
 
 const { renderGeminiMessage } = require("../../providers/dom/gemini-message");
-const { GeminiProvider } = require("../../providers/gemini");
+const {
+    GeminiProvider,
+    RESPONSE_SELECTOR,
+    readGeminiThinkingSignature,
+} = require("../../providers/gemini");
 const { extractActionEnvelope, hasActionEnvelope } = require("../../parse/json-candidate");
 const { build, text } = require("./fake-dom");
 
@@ -294,6 +298,37 @@ async function main() {
             "两个代码块语言正确",
             output.indexOf(FENCE + "bash") !== -1 && output.indexOf(FENCE + "python") !== -1
         );
+    }
+
+    // ------------------------------------------------------------
+    // 9. 2026-12 前端改版：回复容器从 <model-response> 换成
+    // section[data-test-id="model-response"]，思考签名纳入 data-turn-status。
+    // 真机曾因选择器没跟上导致抓取永远超时。
+    // ------------------------------------------------------------
+    {
+        check(
+            "回复选择器指向 data-test-id 新结构",
+            RESPONSE_SELECTOR === "section[data-test-id='model-response']",
+            RESPONSE_SELECTOR
+        );
+        check(
+            "旧 <model-response> 不再作为选择器",
+            RESPONSE_SELECTOR.indexOf("model-response") !== -1 &&
+                RESPONSE_SELECTOR.indexOf("section[") === 0
+        );
+
+        const toEl = (attrs = {}) => ({
+            getAttribute: (name) => (Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null),
+            querySelector: () => null,
+        });
+        const settled = readGeminiThinkingSignature(toEl({ "data-turn-status": "settled" }));
+        const thinking = readGeminiThinkingSignature(toEl({ "data-turn-status": "thinking" }));
+        check(
+            "思考签名区分 settled / thinking",
+            settled.indexOf("settled") !== -1 && thinking.indexOf("thinking") !== -1
+        );
+        const noStatus = readGeminiThinkingSignature(toEl());
+        check("无状态属性时签名仍可用（旧界面兼容）", typeof noStatus === "string");
     }
 
     console.log("");

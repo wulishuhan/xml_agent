@@ -139,11 +139,18 @@ class Agent extends EventEmitter {
                 hard: true,
             });
 
-            if (this.provider && typeof this.provider.close === "function") {
-                Promise.resolve()
-                    .then(() => this.provider.close())
-                    .catch(() => {});
-            }
+            // 走统一的 closeProvider()：它会置空 this.provider、关掉在途浏览器，
+            // 并在 provider 层同步打上 closed 标志，让在途等待循环立即收敛。
+            // 此前这里 fire-and-forget 直接调 provider.close()，既不置空 provider
+            // （收敛路径会二次 close），也不保证在途 send() 能快速退出。
+            Promise.resolve()
+                .then(() => this.closeProvider())
+                .catch((error) => {
+                    this.emitEvent("provider.close_error", {
+                        provider: this.providerName,
+                        error: error.message,
+                    });
+                });
         }, this.runTimeoutMs);
         // 刻意不 unref：运行期间它是"必须活到点"的看门狗，
         // 正常结束时由 closeProvider 清掉。
@@ -340,6 +347,9 @@ class Agent extends EventEmitter {
             });
             await this.provider.start();
             if (this.stopRequested || this.status !== "running") {
+                // start 期间收到 stop：provider 已创建并拉起浏览器，必须收摊，
+                // 否则会留下孤儿浏览器占着 CDP 端口。
+                await this.closeProvider();
                 return this.getResult();
             }
             this.emitEvent("provider.started", {
@@ -350,6 +360,8 @@ class Agent extends EventEmitter {
             // 先把用户随任务附带的图片上传给模型，模型在第一条 prompt 时就能看到它们。
             await this.uploadPresetImages();
             if (this.stopRequested || this.status !== "running") {
+                // 同上：上传阶段被停止也要关闭 provider，避免浏览器残留。
+                await this.closeProvider();
                 return this.getResult();
             }
             let prompt = getFirstPromptForProtocol(

@@ -673,6 +673,8 @@ class GeminiProvider extends BrowserChatProvider {
 module.exports = {
     GeminiProvider,
     GEMINI_CONVERSATION_PATTERN,
+    RESPONSE_SELECTOR,
+    readGeminiThinkingSignature,
     renderGeminiMessage,
     // provider 元数据：注册表据此创建实例、解析访问地址与会话 id
     meta: {

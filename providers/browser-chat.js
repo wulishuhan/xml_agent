@@ -1,4 +1,4 @@
-const { BrowserAgent } = require("./browser-agent");
+const { BrowserAgent, PROVIDER_CLOSED_CODE } = require("./browser-agent");
 const { collectFiberCandidates } = require("./dom/fiber");
 const { balanceMarkdownFences, extractJsonActionCandidate } = require("./markdown-fence-utils");
 
@@ -143,6 +143,7 @@ class BrowserChatProvider extends BrowserAgent {
         let lastText = oldResponse || "";
 
         while (Date.now() - start < timeout) {
+            this.assertUsable("waitForResponseStart");
             if (!this.isPageAlive()) {
                 await this.handlePageClosedWhileWaiting("waitForResponseStart");
             }
@@ -201,6 +202,7 @@ class BrowserChatProvider extends BrowserAgent {
         // 代价：页面上可能出现两条相同消息；相比"把历史回复当结果"这个错误可轻得多。
         const attempts = this.sendRecoveryAttempts || 2;
         for (let attempt = 0; attempt < attempts; attempt++) {
+            this.assertUsable("send");
             // 先记录"发送前"的状态，之后靠它区分新回复与历史回复
             const before = await this.captureResponseSnapshot();
 
@@ -215,7 +217,9 @@ class BrowserChatProvider extends BrowserAgent {
                 response = await this.collectResponse(before);
             } catch (error) {
                 const recovered = this.isPageRecoveredError(error);
-                if (!recovered || attempt === attempts - 1) {
+                // 关闭优先：看门狗/stop 已经收摊时绝不再重发，
+                // 否则旧消息会在 Agent 结束后继续发到平台。
+                if (this.isClosed() || !recovered || attempt === attempts - 1) {
                     throw error;
                 }
                 console.warn(
@@ -249,6 +253,8 @@ class BrowserChatProvider extends BrowserAgent {
     救不回来就直接判死，交给上层 Agent 重试（下一步会再走 ensureReady）。
     */
     async handlePageClosedWhileWaiting(context) {
+        // Provider 已被关闭：不要走自愈，直接抛不可恢复错误让上层收敛。
+        this.assertUsable("page-closed-while-waiting:" + context);
         let recovered = false;
         try {
             recovered = await this.ensurePageAlive();
@@ -283,8 +289,15 @@ class BrowserChatProvider extends BrowserAgent {
     isPageUnavailableError(error) {
         return (
             !!error &&
-            (error.code === PAGE_RECOVERED_CODE || error.code === PAGE_CLOSED_CODE)
+            (error.code === PAGE_RECOVERED_CODE ||
+                error.code === PAGE_CLOSED_CODE ||
+                error.code === PROVIDER_CLOSED_CODE)
         );
+    }
+
+    /** Provider 已被 Agent 关闭：不可恢复，不能被任何 catch 降级吞掉。 */
+    isProviderClosedError(error) {
+        return !!error && error.code === PROVIDER_CLOSED_CODE;
     }
 
     assertMessage(message) {
@@ -388,7 +401,10 @@ class BrowserChatProvider extends BrowserAgent {
         } catch (error) {
             // 空回复 / 页面不可用必须原样抛：再等一轮只会白耗超时，
             // 或把会话里的旧回复当成这次结果。
+            // Provider 已关闭时更是无条件抛——所有 provider 都要立刻收敛，
+            // 不能因为某平台没开 rethrowPageUnavailable 就继续等两轮超时。
             if (
+                this.isProviderClosedError(error) ||
                 this.isEmptyResponseError(error) ||
                 (rethrowPageUnavailable && this.isPageUnavailableError(error))
             ) {
@@ -499,6 +515,7 @@ class BrowserChatProvider extends BrowserAgent {
         let pendingSince = 0;
 
         while (Date.now() - start < timeout) {
+            this.assertUsable("waitForNewResponseKey");
             if (!this.isPageAlive()) {
                 await this.handlePageClosedWhileWaiting("waitForNewResponseKey");
             }
